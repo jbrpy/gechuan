@@ -9,6 +9,7 @@
     python ipv6_tunnel_qt.py
 需要管理员权限（添加 Windows 防火墙入站规则）。
 """
+import os
 import socket
 import subprocess
 import sys
@@ -18,6 +19,28 @@ from PySide6 import QtCore, QtGui, QtWidgets
 
 LISTEN_HOST = "::"
 FIREWALL_PREFIX = "IPv6Tunnel_"
+
+
+def resource_path(rel):
+    """兼容源码运行、PyInstaller onedir / onefile 的资源定位。"""
+    bases = [getattr(sys, "_MEIPASS", None),
+             os.path.dirname(os.path.abspath(__file__))]
+    if getattr(sys, "frozen", False):
+        bases.insert(0, os.path.dirname(sys.executable))
+    for base in bases:
+        if not base:
+            continue
+        for cand in (base, os.path.join(base, "_internal")):
+            p = os.path.join(cand, rel)
+            if os.path.exists(p):
+                return p
+    return os.path.join(bases[0] or ".", rel)
+
+
+def app_icon():
+    """加载应用图标，资源缺失时返回空图标（不影响运行）。"""
+    icon = QtGui.QIcon(resource_path("app.ico"))
+    return icon
 
 
 # ---------------- 后端 ----------------
@@ -62,8 +85,17 @@ class TunnelManager:
 
     @staticmethod
     def _run(cmd):
-        """执行命令，字节输出按 replace 解码，避免中文系统 GBK 字节触发 UnicodeDecodeError。"""
-        p = subprocess.run(cmd, capture_output=True)
+        """执行命令，字节输出按 replace 解码，避免中文系统 GBK 字节触发 UnicodeDecodeError。
+        Windows 下隐藏控制台子进程窗口，避免弹出 PowerShell / netsh 黑窗。"""
+        startupinfo = None
+        creationflags = 0
+        if sys.platform == "win32":
+            startupinfo = subprocess.STARTUPINFO()
+            startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+            startupinfo.wShowWindow = 0  # SW_HIDE
+            creationflags = 0x08000000   # CREATE_NO_WINDOW
+        p = subprocess.run(cmd, capture_output=True,
+                           startupinfo=startupinfo, creationflags=creationflags)
         out = p.stdout.decode("utf-8", errors="replace")
         err = p.stderr.decode("utf-8", errors="replace")
         return p.returncode, out, err
@@ -273,6 +305,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.manager = TunnelManager(self.bridge.log.emit)
 
         self.setWindowTitle("IPv6 多端口公网转发工具")
+        self.setWindowIcon(app_icon())
         self.resize(960, 640)
         self._build_ui()
         self._refresh_table()
@@ -506,6 +539,7 @@ def _apply_style(app):
 
 def main():
     app = QtWidgets.QApplication(sys.argv)
+    app.setWindowIcon(app_icon())
     _apply_style(app)
     win = MainWindow()
     win.show()
