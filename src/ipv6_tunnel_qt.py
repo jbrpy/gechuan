@@ -1,14 +1,17 @@
 # -*- coding: utf-8 -*-
 """
-多端口 IPv6 -> IPv4 TCP 转发工具（Qt / PySide6 版）
-- 主界面只放「添加转发规则」按钮，点击弹出添加对话框
-- 列表点击任意一行即可选中，「启动选中 / 停止选中」单独作用于该行
-- 自动检测本机稳定公网 IPv6，纯 IP 暴露到公网，不使用域名
+隔川：多端口 IPv6 -> IPv4 TCP 转发工具（Qt / PySide6 版）
+- 单窗口多页面：主界面、设置页面、IPv6 错误页
+- 主界面左上角齿轮进入设置，设置页左上角箭头返回
+- 支持窗口置顶、开机自启动，设置持久化保存
+- 自动检测本机稳定公网 IPv6，不可用时显示错误页
+- 所有控制台子进程均隐藏，不弹出 PowerShell / netsh 黑窗
 
 运行:
     python ipv6_tunnel_qt.py
 需要管理员权限（添加 Windows 防火墙入站规则）。
 """
+import ctypes
 import os
 import socket
 import subprocess
@@ -17,8 +20,15 @@ import threading
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
+if sys.platform == "win32":
+    import winreg
+
+APP_VERSION = "1.1.0"
+APP_NAME = "隔川 IPv6 转发工具"
 LISTEN_HOST = "::"
 FIREWALL_PREFIX = "IPv6Tunnel_"
+RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+RUN_VALUE = "GeChuan"
 
 
 def resource_path(rel):
@@ -39,8 +49,63 @@ def resource_path(rel):
 
 def app_icon():
     """加载应用图标，资源缺失时返回空图标（不影响运行）。"""
-    icon = QtGui.QIcon(resource_path("app.ico"))
-    return icon
+    return QtGui.QIcon(resource_path("app.ico"))
+
+
+def setting_bool(value, default=False):
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    return str(value).lower() in ("1", "true", "yes", "on")
+
+
+def autostart_command():
+    """生成当前程序的开机启动命令，兼容源码与打包程序。"""
+    if getattr(sys, "frozen", False):
+        return subprocess.list2cmdline([sys.executable])
+    pythonw = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
+    interpreter = pythonw if os.path.exists(pythonw) else sys.executable
+    return subprocess.list2cmdline([interpreter, os.path.abspath(__file__)])
+
+
+def is_autostart_enabled():
+    if sys.platform != "win32":
+        return False
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as key:
+            value, _ = winreg.QueryValueEx(key, RUN_VALUE)
+            return bool(value)
+    except OSError:
+        return False
+
+
+def set_autostart(enabled):
+    """写入当前用户启动项，不需要修改系统级启动配置。"""
+    if sys.platform != "win32":
+        raise OSError("当前系统不支持 Windows 开机启动项")
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0,
+                        winreg.KEY_SET_VALUE) as key:
+        if enabled:
+            winreg.SetValueEx(key, RUN_VALUE, 0, winreg.REG_SZ,
+                              autostart_command())
+        else:
+            try:
+                winreg.DeleteValue(key, RUN_VALUE)
+            except FileNotFoundError:
+                pass
+
+
+def set_window_topmost(hwnd, enabled):
+    """显式设置 Win32 置顶标志；不声明 argtypes，避免 64 位 HWND 绑定异常。"""
+    if sys.platform != "win32" or not hwnd:
+        return
+    user32 = ctypes.windll.user32
+    user32.SetWindowPos.restype = ctypes.c_bool
+    # HWND_TOPMOST=-1 / HWND_NOTOPMOST=-2；NOMOVE|NOSIZE|NOACTIVATE=0x13。
+    z_order = ctypes.c_void_p(-1 if enabled else -2)
+    user32.SetWindowPos(ctypes.c_void_p(int(hwnd)), z_order,
+                         0, 0, 0, 0, 0x0013)
 
 
 # ---------------- 后端 ----------------
@@ -85,15 +150,14 @@ class TunnelManager:
 
     @staticmethod
     def _run(cmd):
-        """执行命令，字节输出按 replace 解码，避免中文系统 GBK 字节触发 UnicodeDecodeError。
-        Windows 下隐藏控制台子进程窗口，避免弹出 PowerShell / netsh 黑窗。"""
+        """隐藏 Windows 控制台子进程，并容错解码中文系统输出。"""
         startupinfo = None
         creationflags = 0
         if sys.platform == "win32":
             startupinfo = subprocess.STARTUPINFO()
             startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
             startupinfo.wShowWindow = 0  # SW_HIDE
-            creationflags = 0x08000000   # CREATE_NO_WINDOW
+            creationflags = subprocess.CREATE_NO_WINDOW
         p = subprocess.run(cmd, capture_output=True,
                            startupinfo=startupinfo, creationflags=creationflags)
         out = p.stdout.decode("utf-8", errors="replace")
@@ -102,17 +166,26 @@ class TunnelManager:
 
     @staticmethod
     def detect_ipv6():
+        """返回稳定的公网 IPv6；没有可用公网地址时返回空字符串。"""
         try:
             ps = (
-                '$a = Get-NetIPAddress -AddressFamily IPv6 | '
-                'Where-Object {$_.IPAddress -notlike "fe80*" -and $_.IPAddress -ne "::1"}; '
-                '$l = $a | Where-Object {$_.SuffixOrigin -eq "Link"}; '
-                'if ($l) { ($l | Select-Object -First 1).IPAddress } '
-                'else { ($a | Select-Object -First 1).IPAddress }'
+                '$a = Get-NetIPAddress -AddressFamily IPv6 -ErrorAction SilentlyContinue | '
+                'Where-Object {$_.IPAddress -notlike "fe80*" -and '
+                '$_.IPAddress -notlike "fc*" -and $_.IPAddress -notlike "fd*" -and '
+                '$_.IPAddress -ne "::1" -and $_.AddressState -eq "Preferred"}; '
+                '$l = $a | Where-Object {$_.SuffixOrigin -eq "Link" -and '
+                '$_.PrefixOrigin -ne "WellKnown"}; '
+                'if ($l) { ($l | Sort-Object InterfaceIndex | Select-Object -First 1).IPAddress } '
+                'else { ($a | Sort-Object InterfaceIndex | Select-Object -First 1).IPAddress }'
             )
             rc, out, _ = TunnelManager._run(
-                ["powershell", "-NoProfile", "-Command", ps])
-            return out.strip() if rc == 0 else ""
+                ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps])
+            address = out.strip().splitlines()[0].strip() if out.strip() else ""
+            if rc != 0 or not address:
+                return ""
+            ip = socket.inet_pton(socket.AF_INET6, address)
+            # 仅接受全局单播地址，排除链路本地、ULA、回环等。
+            return address if ip[0] & 0xE0 == 0x20 else ""
         except Exception:
             return ""
 
@@ -303,26 +376,70 @@ class MainWindow(QtWidgets.QMainWindow):
         self.bridge = Bridge()
         self.bridge.log.connect(self.append_log)
         self.manager = TunnelManager(self.bridge.log.emit)
+        self.settings = QtCore.QSettings("GeChuan", "GeChuan")
 
-        self.setWindowTitle("IPv6 多端口公网转发工具")
+        self.setWindowTitle(APP_NAME)
         self.setWindowIcon(app_icon())
-        self.resize(960, 640)
-        self._build_ui()
+        self.resize(960, 680)
+
+        self.stack = QtWidgets.QStackedWidget()
+        self.setCentralWidget(self.stack)
+        self.main_page = QtWidgets.QWidget()
+        self.settings_page = QtWidgets.QWidget()
+        self.error_page = QtWidgets.QWidget()
+        self.stack.addWidget(self.main_page)
+        self.stack.addWidget(self.settings_page)
+        self.stack.addWidget(self.error_page)
+
+        self._build_main_ui()
+        self._build_settings_ui()
+        self._build_error_ui()
         self._refresh_table()
+        self._update_network_settings()
+
+        always_on_top = setting_bool(self.settings.value("always_on_top"), False)
+        self.always_on_top = always_on_top
+        self.top_check.setChecked(always_on_top)
+        self.autostart_check.setChecked(is_autostart_enabled())
 
         self.timer = QtCore.QTimer(self)
         self.timer.timeout.connect(self._refresh_table)
         self.timer.start(1500)
+        self.stack.setCurrentWidget(self.main_page if self.manager.ipv6 else self.error_page)
 
-    def _build_ui(self):
-        central = QtWidgets.QWidget()
-        self.setCentralWidget(central)
-        root = QtWidgets.QVBoxLayout(central)
+    # ---- 页面构建 ----
+    def _page_header(self, title, back=False):
+        layout = QtWidgets.QHBoxLayout()
+        if back:
+            back_btn = QtWidgets.QToolButton()
+            back_btn.setText("←")
+            back_btn.setObjectName("navButton")
+            back_btn.setToolTip("返回主界面")
+            back_btn.setCursor(QtCore.Qt.PointingHandCursor)
+            back_btn.clicked.connect(self.show_main)
+            layout.addWidget(back_btn)
+        else:
+            settings_btn = QtWidgets.QToolButton()
+            settings_btn.setText("⚙")
+            settings_btn.setObjectName("navButton")
+            settings_btn.setToolTip("设置")
+            settings_btn.setCursor(QtCore.Qt.PointingHandCursor)
+            settings_btn.clicked.connect(self.show_settings)
+            layout.addWidget(settings_btn)
+        label = QtWidgets.QLabel(title)
+        label.setObjectName("pageTitle")
+        layout.addWidget(label)
+        layout.addStretch(1)
+        return layout
+
+    def _build_main_ui(self):
+        root = QtWidgets.QVBoxLayout(self.main_page)
         root.setContentsMargins(16, 16, 16, 16)
         root.setSpacing(12)
 
-        # 顶部：IPv6 地址栏
-        top = QtWidgets.QHBoxLayout()
+        # 顶部：设置齿轮、标题、IPv6 地址栏
+        top = self._page_header("隔川")
+        top.addSpacing(8)
         top.addWidget(QtWidgets.QLabel("本机公网 IPv6："))
         self.ipv6_edit = QtWidgets.QLineEdit(self.manager.ipv6 or "未检测到公网 IPv6")
         self.ipv6_edit.setReadOnly(True)
@@ -372,9 +489,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.table.setAlternatingRowColors(True)
         header = self.table.horizontalHeader()
         header.setSectionResizeMode(0, QtWidgets.QHeaderView.Stretch)
-        header.setSectionResizeMode(1, QtWidgets.QHeaderView.ResizeToContents)
-        header.setSectionResizeMode(2, QtWidgets.QHeaderView.ResizeToContents)
-        header.setSectionResizeMode(3, QtWidgets.QHeaderView.ResizeToContents)
+        for i in (1, 2, 3):
+            header.setSectionResizeMode(i, QtWidgets.QHeaderView.ResizeToContents)
         root.addWidget(self.table, 1)
 
         # 日志
@@ -386,20 +502,202 @@ class MainWindow(QtWidgets.QMainWindow):
         log_layout.addWidget(self.logbox)
         root.addWidget(log_frame, 1)
 
-    # ---- 辅助 ----
+    def _build_settings_ui(self):
+        root = QtWidgets.QVBoxLayout(self.settings_page)
+        root.setContentsMargins(16, 16, 16, 16)
+        root.setSpacing(14)
+        root.addLayout(self._page_header("设置", back=True))
+
+        body = QtWidgets.QHBoxLayout()
+        body.setSpacing(16)
+        self.settings_nav = QtWidgets.QListWidget()
+        self.settings_nav.setObjectName("settingsNav")
+        self.settings_nav.setFixedWidth(150)
+        self.settings_nav.addItems(["常规设置", "网络设置", "关于软件"])
+        self.settings_nav.setCurrentRow(0)
+        body.addWidget(self.settings_nav)
+
+        self.settings_stack = QtWidgets.QStackedWidget()
+        self.settings_nav.currentRowChanged.connect(self.settings_stack.setCurrentIndex)
+        self.settings_stack.addWidget(self._general_settings_page())
+        self.settings_stack.addWidget(self._network_settings_page())
+        self.settings_stack.addWidget(self._about_settings_page())
+        body.addWidget(self.settings_stack, 1)
+        root.addLayout(body, 1)
+
+    def _general_settings_page(self):
+        page = QtWidgets.QWidget()
+        layout = QtWidgets.QVBoxLayout(page)
+        layout.setContentsMargins(4, 4, 4, 4)
+        layout.setSpacing(14)
+
+        startup_group = QtWidgets.QGroupBox("启动")
+        startup_layout = QtWidgets.QVBoxLayout(startup_group)
+        self.autostart_check = QtWidgets.QCheckBox("开机自动启动隔川")
+        self.autostart_check.toggled.connect(self.on_autostart_changed)
+        startup_layout.addWidget(self.autostart_check)
+        startup_hint = QtWidgets.QLabel("登录 Windows 后自动运行本工具，启动项仅对当前用户生效。")
+        startup_hint.setObjectName("hint")
+        startup_hint.setWordWrap(True)
+        startup_layout.addWidget(startup_hint)
+        layout.addWidget(startup_group)
+
+        window_group = QtWidgets.QGroupBox("窗口")
+        window_layout = QtWidgets.QVBoxLayout(window_group)
+        self.top_check = QtWidgets.QCheckBox("窗口始终显示在其他应用窗口之上")
+        self.top_check.toggled.connect(self.on_always_on_top_changed)
+        window_layout.addWidget(self.top_check)
+        top_hint = QtWidgets.QLabel("开启后，切换到浏览器、游戏或其他软件时，隔川仍保持在最前端。")
+        top_hint.setObjectName("hint")
+        top_hint.setWordWrap(True)
+        window_layout.addWidget(top_hint)
+        layout.addWidget(window_group)
+        layout.addStretch(1)
+        return page
+
+    def _network_settings_page(self):
+        page = QtWidgets.QWidget()
+        layout = QtWidgets.QVBoxLayout(page)
+        layout.setContentsMargins(4, 4, 4, 4)
+        layout.setSpacing(14)
+        group = QtWidgets.QGroupBox("IPv6 状态")
+        form = QtWidgets.QFormLayout(group)
+        self.network_status_label = QtWidgets.QLabel()
+        form.addRow("检测结果：", self.network_status_label)
+        self.network_address_edit = QtWidgets.QLineEdit()
+        self.network_address_edit.setReadOnly(True)
+        form.addRow("公网地址：", self.network_address_edit)
+        detect_btn = QtWidgets.QPushButton("重新检测 IPv6")
+        detect_btn.clicked.connect(self.refresh_ipv6)
+        form.addRow("", detect_btn)
+        layout.addWidget(group)
+        hint = QtWidgets.QLabel(
+            "启动时会自动检测稳定的公网 IPv6。没有可用地址时，软件会显示错误页；"
+            "检测成功后才会进入转发主界面。对外访问还需光猫或路由器放行 IPv6 入站端口。")
+        hint.setObjectName("hint")
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+        layout.addStretch(1)
+        return page
+
+    def _about_settings_page(self):
+        page = QtWidgets.QWidget()
+        layout = QtWidgets.QVBoxLayout(page)
+        layout.setContentsMargins(4, 4, 4, 4)
+        group = QtWidgets.QGroupBox("软件信息")
+        form = QtWidgets.QFormLayout(group)
+        form.addRow("名称：", QtWidgets.QLabel(APP_NAME))
+        form.addRow("版本：", QtWidgets.QLabel(APP_VERSION))
+        form.addRow("技术：", QtWidgets.QLabel("Python · PySide6 · IPv6 TCP 转发"))
+        repo = QtWidgets.QLabel('<a href="https://github.com/jbrpy/gechuan">github.com/jbrpy/gechuan</a>')
+        repo.setOpenExternalLinks(True)
+        form.addRow("项目：", repo)
+        layout.addWidget(group)
+        license_label = QtWidgets.QLabel("开源许可：MIT License")
+        license_label.setObjectName("hint")
+        layout.addWidget(license_label)
+        layout.addStretch(1)
+        return page
+
+    def _build_error_ui(self):
+        outer = QtWidgets.QVBoxLayout(self.error_page)
+        outer.setContentsMargins(40, 40, 40, 40)
+        outer.addStretch(1)
+        center = QtWidgets.QVBoxLayout()
+        center.setSpacing(16)
+
+        icon = QtWidgets.QLabel("!")
+        icon.setObjectName("errorIcon")
+        icon.setAlignment(QtCore.Qt.AlignCenter)
+        center.addWidget(icon)
+        title = QtWidgets.QLabel("当前无法使用公网 IPv6")
+        title.setObjectName("errorTitle")
+        title.setAlignment(QtCore.Qt.AlignCenter)
+        center.addWidget(title)
+        self.error_detail = QtWidgets.QLabel(
+            "没有检测到可用的公网 IPv6 地址，因此无法启动端口转发。\n"
+            "请检查网卡是否启用 IPv6、宽带是否下发公网 IPv6，然后重新检测。")
+        self.error_detail.setObjectName("hint")
+        self.error_detail.setAlignment(QtCore.Qt.AlignCenter)
+        self.error_detail.setWordWrap(True)
+        center.addWidget(self.error_detail)
+
+        buttons = QtWidgets.QHBoxLayout()
+        buttons.addStretch(1)
+        retry_btn = QtWidgets.QPushButton("重新检测")
+        retry_btn.setObjectName("primary")
+        retry_btn.clicked.connect(self.retry_ipv6)
+        quit_btn = QtWidgets.QPushButton("退出软件")
+        quit_btn.clicked.connect(self.close)
+        buttons.addWidget(retry_btn)
+        buttons.addWidget(quit_btn)
+        buttons.addStretch(1)
+        center.addLayout(buttons)
+        outer.addLayout(center)
+        outer.addStretch(1)
+
+    # ---- 页面导航 ----
+    def show_settings(self):
+        self._update_network_settings()
+        self.stack.setCurrentWidget(self.settings_page)
+
+    def show_main(self):
+        self.stack.setCurrentWidget(self.main_page if self.manager.ipv6 else self.error_page)
+
+    def retry_ipv6(self):
+        self.manager.ipv6 = self.manager.detect_ipv6()
+        self.ipv6_edit.setText(self.manager.ipv6 or "未检测到公网 IPv6")
+        self._update_network_settings()
+        if self.manager.ipv6:
+            self.stack.setCurrentWidget(self.main_page)
+        else:
+            self.error_detail.setText(
+                "重新检测后仍未找到可用的公网 IPv6 地址。\n"
+                "请确认网卡已启用 IPv6，并联系宽带运营商确认是否提供公网 IPv6。")
+
+    # ---- 设置处理 ----
+    def on_always_on_top_changed(self, enabled):
+        self.settings.setValue("always_on_top", enabled)
+        self.apply_always_on_top(enabled)
+
+    def apply_always_on_top(self, enabled):
+        """同步 Qt 原生置顶标志，再用 Win32 兜底保证实际置顶位生效。"""
+        self.always_on_top = enabled
+        self.setWindowFlag(QtCore.Qt.WindowStaysOnTopHint, enabled)
+        if self.isVisible():
+            self.show()
+        set_window_topmost(self.winId(), enabled)
+
+    def on_autostart_changed(self, enabled):
+        try:
+            set_autostart(enabled)
+            self.settings.setValue("autostart", enabled)
+        except OSError as e:
+            self.autostart_check.blockSignals(True)
+            self.autostart_check.setChecked(not enabled)
+            self.autostart_check.blockSignals(False)
+            QtWidgets.QMessageBox.warning(self, "设置失败", f"无法修改开机启动项：{e}")
+
+    def _update_network_settings(self):
+        available = bool(self.manager.ipv6)
+        self.network_status_label.setText("可用" if available else "不可用")
+        self.network_status_label.setStyleSheet(
+            "color: #15803d; font-weight: 600;" if available
+            else "color: #dc2626; font-weight: 600;")
+        self.network_address_edit.setText(self.manager.ipv6 or "未检测到公网 IPv6")
+
+    # ---- 转发辅助 ----
     def _selected_ep(self):
         row = self.table.currentRow()
         if row < 0:
             return None
         item = self.table.item(row, 0)
-        if item is None:
-            return None
-        return item.data(QtCore.Qt.UserRole)
+        return item.data(QtCore.Qt.UserRole) if item is not None else None
 
     def append_log(self, msg):
         self.logbox.appendPlainText(msg)
 
-    # ---- 事件 ----
+    # ---- 转发事件 ----
     def on_add(self):
         dlg = AddDialog(self)
         if dlg.exec() != QtWidgets.QDialog.Accepted:
@@ -433,9 +731,6 @@ class MainWindow(QtWidgets.QMainWindow):
         if ep is None:
             QtWidgets.QMessageBox.information(self, "提示", "请先在列表中选中一条规则")
             return
-        rule = self.manager.rules.get(ep)
-        if not rule:
-            return
         ret = QtWidgets.QMessageBox.question(
             self, "确认", f"删除对外端口 {ep} 的转发规则？")
         if ret == QtWidgets.QMessageBox.Yes:
@@ -457,14 +752,15 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def copy_selected(self):
         row = self.table.currentRow()
-        if row < 0:
-            return
-        text = self.table.item(row, 0).text()
-        QtGui.QGuiApplication.clipboard().setText(text)
+        if row >= 0:
+            QtGui.QGuiApplication.clipboard().setText(self.table.item(row, 0).text())
 
     def refresh_ipv6(self):
         self.manager.ipv6 = self.manager.detect_ipv6()
         self.ipv6_edit.setText(self.manager.ipv6 or "未检测到公网 IPv6")
+        self._update_network_settings()
+        if not self.manager.ipv6:
+            self.stack.setCurrentWidget(self.error_page)
         self._refresh_table()
 
     # ---- 表格刷新（保留选中） ----
@@ -476,22 +772,17 @@ class MainWindow(QtWidgets.QMainWindow):
             row = self.table.rowCount()
             self.table.insertRow(row)
             pub = f"[{self.manager.ipv6}]:{ep}" if self.manager.ipv6 else f"[无IPv6]:{ep}"
-            target = f"{rule.dst_host}:{rule.dst_port}"
-            status = "运行中" if rule.running else "已停止"
             cells = [
                 QtWidgets.QTableWidgetItem(pub),
-                QtWidgets.QTableWidgetItem(target),
-                QtWidgets.QTableWidgetItem(status),
+                QtWidgets.QTableWidgetItem(f"{rule.dst_host}:{rule.dst_port}"),
+                QtWidgets.QTableWidgetItem("运行中" if rule.running else "已停止"),
                 QtWidgets.QTableWidgetItem(str(rule.active)),
             ]
             cells[0].setData(QtCore.Qt.UserRole, ep)
-            for c in cells:
-                c.setTextAlignment(QtCore.Qt.AlignVCenter | QtCore.Qt.AlignHCenter) \
-                    if c is not cells[0] else None
-            self.table.setItem(row, 0, cells[0])
-            self.table.setItem(row, 1, cells[1])
-            self.table.setItem(row, 2, cells[2])
-            self.table.setItem(row, 3, cells[3])
+            for c in cells[1:]:
+                c.setTextAlignment(QtCore.Qt.AlignVCenter | QtCore.Qt.AlignHCenter)
+            for col, cell in enumerate(cells):
+                self.table.setItem(row, col, cell)
             if ep == selected:
                 self.table.selectRow(row)
         self.table.setSortingEnabled(True)
@@ -504,8 +795,22 @@ class MainWindow(QtWidgets.QMainWindow):
 def _apply_style(app):
     app.setStyle("Fusion")
     app.setStyleSheet("""
-        QMainWindow, QDialog { background: #f5f6f8; }
+        QMainWindow, QDialog, QStackedWidget, QWidget { background: #f5f6f8; }
         QLabel { color: #1f2430; }
+        QLabel#pageTitle { font-size: 20px; font-weight: 700; }
+        QLabel#hint { color: #64748b; font-size: 12px; }
+        QLabel#errorIcon {
+            background: #fee2e2; color: #dc2626; border-radius: 30px;
+            font-size: 36px; font-weight: 700; min-width: 60px; max-width: 60px;
+            min-height: 60px; max-height: 60px;
+        }
+        QLabel#errorTitle { font-size: 24px; font-weight: 700; color: #b91c1c; }
+        QToolButton#navButton {
+            border: 1px solid #d0d4dc; border-radius: 9px; background: #ffffff;
+            color: #334155; font-family: "Segoe UI Symbol"; font-size: 22px;
+            min-width: 36px; max-width: 36px; min-height: 36px; max-height: 36px;
+        }
+        QToolButton#navButton:hover { background: #eaf1ff; border-color: #2563eb; }
         QPushButton {
             padding: 8px 14px; border-radius: 8px;
             border: 1px solid #d0d4dc; background: #ffffff; color: #1f2430;
@@ -530,19 +835,35 @@ def _apply_style(app):
             border-right: 1px solid #e0e3ea; font-weight: 600;
         }
         QTableWidget::item:selected { background: #dbeafe; color: #1f2430; }
-        QGroupBox { font-weight: 600; border: 1px solid #e0e3ea; border-radius: 10px; margin-top: 8px; }
+        QListWidget#settingsNav {
+            border: 1px solid #e0e3ea; border-radius: 10px; background: #ffffff;
+            padding: 8px; outline: none; font-size: 14px;
+        }
+        QListWidget#settingsNav::item { padding: 12px; border-radius: 7px; }
+        QListWidget#settingsNav::item:selected { background: #2563eb; color: #ffffff; }
+        QCheckBox { font-size: 14px; spacing: 8px; padding: 4px; }
+        QCheckBox::indicator { width: 18px; height: 18px; }
+        QGroupBox {
+            font-weight: 600; border: 1px solid #e0e3ea; border-radius: 10px;
+            margin-top: 10px; padding-top: 12px; background: #ffffff;
+        }
         QGroupBox::title { subcontrol-origin: margin; left: 12px; padding: 0 6px; }
         QPlainTextEdit { border: 1px solid #e0e3ea; border-radius: 8px; background: #ffffff; }
         QFormLayout { font-size: 13px; }
+        QScrollArea { border: none; }
     """)
 
 
 def main():
     app = QtWidgets.QApplication(sys.argv)
+    app.setApplicationName(APP_NAME)
+    app.setApplicationVersion(APP_VERSION)
+    app.setOrganizationName("GeChuan")
     app.setWindowIcon(app_icon())
     _apply_style(app)
     win = MainWindow()
     win.show()
+    win.apply_always_on_top(win.always_on_top)
     sys.exit(app.exec())
 
 
