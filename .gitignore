@@ -14,5 +14,6 @@ venv/
 # 临时/日志
 *.log
 *.err
+assets/app_preview.png
 .idea/
 .vscode/
