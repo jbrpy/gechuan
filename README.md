@@ -11,7 +11,7 @@
 - **端口映射**：对外 IPv6 端口可与本机端口相同，也可自定义；默认转发到 `127.0.0.1`。
 - **状态可视**：列表展示公网访问地址、转发目标、运行状态、当前连接数；底部日志记录连接与异常。
 - **防火墙联动**：启动规则时自动添加 Windows 入站规则，删除规则时清理。
-- **无控制台窗口**：打包为无后台黑窗的 Windows 桌面程序。
+- **无控制台窗口**：主程序与后台调用的 `powershell` / `netsh` 子进程均隐藏，不弹出黑窗；带自定义应用图标。
 
 ## 界面说明
 
@@ -38,10 +38,19 @@ python src/ipv6_tunnel_qt.py
 
 ## 打包
 
+打包额外依赖 Pillow（仅用于生成应用图标）。先生成图标，再打包：
+
+### 0. 生成应用图标
+
+```bash
+python assets/make_icon.py
+```
+
 ### 1. 生成无控制台 exe（PyInstaller）
 
 ```bash
 python -m PyInstaller --noconfirm --clean --windowed --onedir --name GeChuan ^
+  --icon assets\app.ico --add-data "assets\app.ico;." ^
   --distpath dist --workpath build src/ipv6_tunnel_qt.py
 ```
 
