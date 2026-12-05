@@ -1,0 +1,18 @@
+# 构建产物
+build/
+dist/
+installer_output/
+*.spec
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# 临时/日志
+*.log
+*.err
+.idea/
+.vscode/
