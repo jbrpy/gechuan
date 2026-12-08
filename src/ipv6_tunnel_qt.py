@@ -12,6 +12,8 @@
 需要管理员权限（添加 Windows 防火墙入站规则）。
 """
 import ctypes
+import datetime
+import json
 import os
 import socket
 import subprocess
@@ -23,7 +25,7 @@ from PySide6 import QtCore, QtGui, QtWidgets
 if sys.platform == "win32":
     import winreg
 
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.2.0"
 APP_NAME = "隔川 IPv6 转发工具"
 LISTEN_HOST = "::"
 FIREWALL_PREFIX = "IPv6Tunnel_"
@@ -118,6 +120,9 @@ class Rule:
         self.sock = None
         self.accept_thread = None
         self.active = 0
+        self.rx_bytes = 0
+        self.tx_bytes = 0
+        self.blocked = 0
         self.lock = threading.Lock()
         self.last_error = ""
 
@@ -130,17 +135,64 @@ class Rule:
             self.active = max(0, self.active - 1)
 
 
+class PacketRecord:
+    """一条入站/出站流量记录；待处理记录可被 GUI 放行、丢弃或替换。"""
+    _next_id = 1
+
+    def __init__(self, port, peer, direction, data, client=None, upstream=None, hold=False):
+        self.id = PacketRecord._next_id
+        PacketRecord._next_id += 1
+        self.timestamp = datetime.datetime.now().strftime("%H:%M:%S")
+        self.port = port
+        self.peer = peer
+        self.direction = direction
+        self.data = data or b""
+        self.client = client
+        self.upstream = upstream
+        self.hold = hold
+        self.decision = "pending"
+        self.replacement = None
+        self.event = threading.Event() if hold else None
+        self.status = "待处理" if hold else "已转发"
+        self.preview = self._preview()
+
+    def _preview(self):
+        try:
+            text = self.data.decode("utf-8", errors="replace")
+        except Exception:
+            text = ""
+        text = " ".join(text.split())
+        return text[:120]
+
+    def hex_text(self):
+        return " ".join(f"{b:02x}" for b in self.data)
+
+    def text(self):
+        return self.data.decode("utf-8", errors="replace")
+
+
 class Bridge(QtCore.QObject):
-    """跨线程日志信号：子线程通过它把日志发到 GUI 线程。"""
+    """跨线程日志与流量信号：子线程通过它把事件发到 GUI 线程。"""
     log = QtCore.Signal(str)
+    packet = QtCore.Signal(object)
 
 
 class TunnelManager:
-    def __init__(self, log_cb):
+    def __init__(self, log_cb, packet_cb=None):
         self.rules = {}
         self.lock = threading.Lock()
         self.log_cb = log_cb
+        self.packet_cb = packet_cb
         self.ipv6 = self.detect_ipv6()
+
+        # 监视器与拦截策略
+        self.monitor_enabled = True
+        self.global_block = False
+        self.hold_inbound = False
+        self.blocked_ports = set()
+        self.blacklist = {}  # IP -> {0 表示全部端口, 否则为具体端口}
+        self.packets = []
+        self.packet_lock = threading.Lock()
 
     def log(self, msg):
         try:
@@ -188,6 +240,77 @@ class TunnelManager:
             return address if ip[0] & 0xE0 == 0x20 else ""
         except Exception:
             return ""
+
+    # ---- 策略与监视 ----
+    def should_block(self, port, peer_ip):
+        peer_ip = (peer_ip or "").split("%")[0]
+        if self.global_block:
+            return True, "全局拦截"
+        if port in self.blocked_ports:
+            return True, "端口拦截"
+        ports = self.blacklist.get(peer_ip)
+        if ports and (0 in ports or port in ports):
+            return True, "IP 黑名单"
+        return False, ""
+
+    def add_blacklist(self, peer_ip, port=None):
+        peer_ip = peer_ip.strip().split("%")[0]
+        if not peer_ip:
+            return False, "IP 不能为空"
+        with self.lock:
+            self.blacklist.setdefault(peer_ip, set()).add(0 if port is None else int(port))
+        return True, ""
+
+    def remove_blacklist(self, peer_ip, port=None):
+        with self.lock:
+            if peer_ip not in self.blacklist:
+                return
+            if port is None:
+                self.blacklist.pop(peer_ip, None)
+            else:
+                self.blacklist[peer_ip].discard(int(port))
+                if not self.blacklist[peer_ip]:
+                    self.blacklist.pop(peer_ip, None)
+
+    def set_port_blocked(self, port, blocked):
+        if blocked:
+            self.blocked_ports.add(int(port))
+        else:
+            self.blocked_ports.discard(int(port))
+
+    def record_packet(self, record):
+        if not self.monitor_enabled:
+            return
+        with self.packet_lock:
+            self.packets.append(record)
+            if len(self.packets) > 500:
+                self.packets.pop(0)
+        if self.packet_cb:
+            try:
+                self.packet_cb(record)
+            except Exception:
+                pass
+
+    def policy_payload(self):
+        return {
+            "monitor_enabled": self.monitor_enabled,
+            "global_block": self.global_block,
+            "hold_inbound": self.hold_inbound,
+            "blocked_ports": sorted(self.blocked_ports),
+            "blacklist": {ip: sorted(ports) for ip, ports in self.blacklist.items()},
+        }
+
+    def load_policy(self, payload):
+        if not isinstance(payload, dict):
+            return
+        self.monitor_enabled = bool(payload.get("monitor_enabled", True))
+        self.global_block = bool(payload.get("global_block", False))
+        self.hold_inbound = bool(payload.get("hold_inbound", False))
+        self.blocked_ports = set(int(x) for x in payload.get("blocked_ports", []))
+        self.blacklist = {
+            str(ip): set(int(p) for p in ports)
+            for ip, ports in payload.get("blacklist", {}).items()
+        }
 
     # ---- 规则增删启停 ----
     def add_rule(self, ext_port, dst_host, dst_port):
@@ -249,20 +372,38 @@ class TunnelManager:
                 client, addr = rule.sock.accept()
             except OSError:
                 break
+            peer_ip = addr[0].split("%")[0] if addr else ""
+            blocked, reason = self.should_block(rule.ext_port, peer_ip)
+            if blocked:
+                rule.blocked += 1
+                self.log(f"已拦截 {peer_ip} -> :{rule.ext_port}（{reason}）")
+                record = PacketRecord(rule.ext_port, peer_ip, "入站", b"", hold=False)
+                record.status = "已拦截"
+                self.record_packet(record)
+                try:
+                    client.close()
+                except OSError:
+                    pass
+                continue
             rule.inc()
-            self.log(f"入站 {addr[0]}:{addr[1]}  ->  :{rule.ext_port}")
-            threading.Thread(target=self._handle, args=(rule, client), daemon=True).start()
+            self.log(f"入站 {peer_ip}:{addr[1]}  ->  :{rule.ext_port}")
+            threading.Thread(
+                target=self._handle, args=(rule, client, peer_ip), daemon=True).start()
         self.log(f"停止监听 :{rule.ext_port}")
 
-    def _handle(self, rule, client):
+    def _handle(self, rule, client, peer_ip):
         upstream = None
         try:
             upstream = socket.create_connection(
                 (rule.dst_host, rule.dst_port), timeout=10)
             t1 = threading.Thread(
-                target=self._relay, args=(client, upstream), daemon=True)
+                target=self._relay,
+                args=(client, upstream, rule, peer_ip, "入站", client, upstream),
+                daemon=True)
             t2 = threading.Thread(
-                target=self._relay, args=(upstream, client), daemon=True)
+                target=self._relay,
+                args=(upstream, client, rule, peer_ip, "出站", client, upstream),
+                daemon=True)
             t1.start()
             t2.start()
             t1.join()
@@ -282,13 +423,31 @@ class TunnelManager:
                         pass
             rule.dec()
 
-    @staticmethod
-    def _relay(src, dst):
+    def _relay(self, src, dst, rule, peer_ip, direction, client, upstream):
         try:
             while True:
                 data = src.recv(65536)
                 if not data:
                     break
+                hold = direction == "入站" and self.hold_inbound
+                record = PacketRecord(
+                    rule.ext_port, peer_ip, direction, data,
+                    client=client, upstream=upstream, hold=hold)
+                self.record_packet(record)
+
+                if hold:
+                    record.event.wait(30)
+                    if record.decision == "drop":
+                        self.log(f"已丢弃 :{rule.ext_port} 的待处理包")
+                        break
+                    if record.replacement is not None:
+                        data = record.replacement
+                    record.status = "已替换" if record.replacement is not None else "已放行"
+                with rule.lock:
+                    if direction == "入站":
+                        rule.rx_bytes += len(data)
+                    else:
+                        rule.tx_bytes += len(data)
                 dst.sendall(data)
         except OSError:
             pass
@@ -369,14 +528,303 @@ class AddDialog(QtWidgets.QDialog):
         return getattr(self, "_result", None)
 
 
+# ---------------- 端口监视器 ----------------
+class MonitorPanel(QtWidgets.QWidget):
+    detachRequested = QtCore.Signal()
+    fullscreenRequested = QtCore.Signal()
+
+    def __init__(self, manager, bridge, parent=None):
+        super().__init__(parent)
+        self.manager = manager
+        self.bridge = bridge
+        self.records = []
+        self._building = False
+
+        root = QtWidgets.QVBoxLayout(self)
+        root.setContentsMargins(12, 12, 12, 12)
+        root.setSpacing(10)
+
+        header = QtWidgets.QHBoxLayout()
+        title = QtWidgets.QLabel("端口监视器")
+        title.setObjectName("pageTitle")
+        header.addWidget(title)
+        header.addStretch(1)
+        self.fullscreen_btn = QtWidgets.QPushButton("全屏")
+        self.detach_btn = QtWidgets.QPushButton("弹出窗口")
+        self.clear_btn = QtWidgets.QPushButton("清空记录")
+        self.fullscreen_btn.clicked.connect(self.fullscreenRequested.emit)
+        self.detach_btn.clicked.connect(self.detachRequested.emit)
+        self.clear_btn.clicked.connect(self.clear_packets)
+        header.addWidget(self.fullscreen_btn)
+        header.addWidget(self.detach_btn)
+        header.addWidget(self.clear_btn)
+        root.addLayout(header)
+
+        policy = QtWidgets.QGroupBox("拦截策略")
+        policy_layout = QtWidgets.QVBoxLayout(policy)
+        self.monitor_check = QtWidgets.QCheckBox("启用流量监视")
+        self.global_block_check = QtWidgets.QCheckBox("全局拦截所有入站连接")
+        self.hold_check = QtWidgets.QCheckBox("手动拦截入站数据包（等待放行/丢弃/替换）")
+        self.monitor_check.toggled.connect(self._on_monitor_toggled)
+        self.global_block_check.toggled.connect(self._on_global_block)
+        self.hold_check.toggled.connect(self._on_hold_toggled)
+        policy_layout.addWidget(self.monitor_check)
+        policy_layout.addWidget(self.global_block_check)
+        policy_layout.addWidget(self.hold_check)
+
+        port_row = QtWidgets.QHBoxLayout()
+        self.port_combo = QtWidgets.QComboBox()
+        self.port_combo.currentTextChanged.connect(self._refresh_port_block)
+        self.port_block_check = QtWidgets.QCheckBox("拦截选中端口")
+        self.port_block_check.toggled.connect(self._on_port_block)
+        port_row.addWidget(QtWidgets.QLabel("端口："))
+        port_row.addWidget(self.port_combo, 1)
+        port_row.addWidget(self.port_block_check)
+        policy_layout.addLayout(port_row)
+
+        black_row = QtWidgets.QHBoxLayout()
+        self.ip_edit = QtWidgets.QLineEdit()
+        self.ip_edit.setPlaceholderText("输入要拉黑的 IPv6 / IPv4，例如 240e:xxxx::1")
+        self.blacklist_port_combo = QtWidgets.QComboBox()
+        self.add_blacklist_btn = QtWidgets.QPushButton("加入黑名单")
+        self.add_blacklist_btn.clicked.connect(self.add_blacklist)
+        black_row.addWidget(self.ip_edit, 1)
+        black_row.addWidget(self.blacklist_port_combo)
+        black_row.addWidget(self.add_blacklist_btn)
+        policy_layout.addLayout(black_row)
+        root.addWidget(policy)
+
+        self.blacklist_table = QtWidgets.QTableWidget(0, 3)
+        self.blacklist_table.setHorizontalHeaderLabels(["IP", "拦截端口", "规则"])
+        self.blacklist_table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectRows)
+        self.blacklist_table.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
+        self.blacklist_table.verticalHeader().setVisible(False)
+        self.blacklist_table.setAlternatingRowColors(True)
+        remove_black_btn = QtWidgets.QPushButton("删除选中黑名单")
+        remove_black_btn.clicked.connect(self.remove_blacklist)
+        root.addWidget(self.blacklist_table, 1)
+        root.addWidget(remove_black_btn)
+
+        self.packet_table = QtWidgets.QTableWidget(0, 7)
+        self.packet_table.setHorizontalHeaderLabels(
+            ["时间", "端口", "来源 IP", "方向", "大小", "状态", "预览"])
+        self.packet_table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectRows)
+        self.packet_table.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
+        self.packet_table.verticalHeader().setVisible(False)
+        self.packet_table.setAlternatingRowColors(True)
+        self.packet_table.currentCellChanged.connect(
+            lambda row, _col, _r, _c: self.select_packet(row))
+        root.addWidget(self.packet_table, 2)
+
+        detail = QtWidgets.QGroupBox("包详情 / 编辑")
+        detail_layout = QtWidgets.QVBoxLayout(detail)
+        self.detail_text = QtWidgets.QPlainTextEdit()
+        self.detail_text.setPlaceholderText("选择一条待处理入站包后，可在这里编辑文本内容并替换放行。")
+        self.hex_view = QtWidgets.QPlainTextEdit()
+        self.hex_view.setReadOnly(True)
+        self.hex_view.setMaximumHeight(90)
+        detail_layout.addWidget(QtWidgets.QLabel("文本内容："))
+        detail_layout.addWidget(self.detail_text, 1)
+        detail_layout.addWidget(QtWidgets.QLabel("HEX："))
+        detail_layout.addWidget(self.hex_view)
+        action_row = QtWidgets.QHBoxLayout()
+        self.allow_btn = QtWidgets.QPushButton("放行")
+        self.drop_btn = QtWidgets.QPushButton("丢弃")
+        self.replace_btn = QtWidgets.QPushButton("替换并放行")
+        self.allow_btn.clicked.connect(lambda: self.resolve_packet("allow"))
+        self.drop_btn.clicked.connect(lambda: self.resolve_packet("drop"))
+        self.replace_btn.clicked.connect(self.replace_packet)
+        action_row.addStretch(1)
+        action_row.addWidget(self.allow_btn)
+        action_row.addWidget(self.drop_btn)
+        action_row.addWidget(self.replace_btn)
+        detail_layout.addLayout(action_row)
+        root.addWidget(detail, 2)
+
+        self.refresh_policy_ui()
+        self.refresh_ports()
+
+    def refresh_ports(self):
+        current = self.port_combo.currentText()
+        self._building = True
+        self.port_combo.clear()
+        self.blacklist_port_combo.clear()
+        self.port_combo.addItem("全部端口")
+        self.blacklist_port_combo.addItem("全部端口")
+        for port in sorted(self.manager.rules):
+            self.port_combo.addItem(str(port))
+            self.blacklist_port_combo.addItem(str(port))
+        if current:
+            self.port_combo.setCurrentText(current)
+        self._building = False
+        self._refresh_port_block()
+
+    def refresh_policy_ui(self):
+        self._building = True
+        self.monitor_check.setChecked(self.manager.monitor_enabled)
+        self.global_block_check.setChecked(self.manager.global_block)
+        self.hold_check.setChecked(self.manager.hold_inbound)
+        self._building = False
+        self._refresh_port_block()
+        self.refresh_blacklist()
+
+    def _selected_port(self, combo):
+        text = combo.currentText()
+        if not text or text == "全部端口":
+            return None
+        try:
+            return int(text)
+        except ValueError:
+            return None
+
+    def _refresh_port_block(self):
+        if self._building:
+            return
+        port = self._selected_port(self.port_combo)
+        self.port_block_check.blockSignals(True)
+        self.port_block_check.setChecked(port is not None and port in self.manager.blocked_ports)
+        self.port_block_check.blockSignals(False)
+
+    def _on_monitor_toggled(self, enabled):
+        self.manager.monitor_enabled = enabled
+
+    def _on_global_block(self, enabled):
+        self.manager.global_block = enabled
+
+    def _on_hold_toggled(self, enabled):
+        self.manager.hold_inbound = enabled
+
+    def _on_port_block(self, enabled):
+        port = self._selected_port(self.port_combo)
+        if port is not None:
+            self.manager.set_port_blocked(port, enabled)
+
+    def add_blacklist(self):
+        ip = self.ip_edit.text().strip()
+        port = self._selected_port(self.blacklist_port_combo)
+        ok, msg = self.manager.add_blacklist(ip, port)
+        if not ok:
+            QtWidgets.QMessageBox.warning(self, "提示", msg)
+            return
+        self.ip_edit.clear()
+        self.refresh_blacklist()
+
+    def remove_blacklist(self):
+        row = self.blacklist_table.currentRow()
+        if row < 0:
+            return
+        ip = self.blacklist_table.item(row, 0).data(QtCore.Qt.UserRole)
+        port = self.blacklist_table.item(row, 1).data(QtCore.Qt.UserRole)
+        self.manager.remove_blacklist(ip, port)
+        self.refresh_blacklist()
+
+    def refresh_blacklist(self):
+        self.blacklist_table.setRowCount(0)
+        for ip, ports in sorted(self.manager.blacklist.items()):
+            for port in sorted(ports):
+                row = self.blacklist_table.rowCount()
+                self.blacklist_table.insertRow(row)
+                port_text = "全部端口" if port == 0 else str(port)
+                cells = [
+                    QtWidgets.QTableWidgetItem(ip),
+                    QtWidgets.QTableWidgetItem(port_text),
+                    QtWidgets.QTableWidgetItem("IP 黑名单"),
+                ]
+                cells[0].setData(QtCore.Qt.UserRole, ip)
+                cells[1].setData(QtCore.Qt.UserRole, port)
+                self.blacklist_table.setItem(row, 0, cells[0])
+                self.blacklist_table.setItem(row, 1, cells[1])
+                self.blacklist_table.setItem(row, 2, cells[2])
+        self.blacklist_table.resizeColumnsToContents()
+
+    def add_packet(self, record):
+        self.records.append(record)
+        if len(self.records) > 500:
+            self.records.pop(0)
+        row = self.packet_table.rowCount()
+        self.packet_table.insertRow(row)
+        cells = [
+            QtWidgets.QTableWidgetItem(record.timestamp),
+            QtWidgets.QTableWidgetItem(str(record.port)),
+            QtWidgets.QTableWidgetItem(record.peer),
+            QtWidgets.QTableWidgetItem(record.direction),
+            QtWidgets.QTableWidgetItem(str(len(record.data))),
+            QtWidgets.QTableWidgetItem(record.status),
+            QtWidgets.QTableWidgetItem(record.preview),
+        ]
+        cells[0].setData(QtCore.Qt.UserRole, record.id)
+        for col, cell in enumerate(cells):
+            self.packet_table.setItem(row, col, cell)
+        self.packet_table.resizeColumnsToContents()
+
+    def select_packet(self, row):
+        if row < 0 or row >= len(self.records):
+            return
+        record = self.records[row]
+        self.detail_text.setPlainText(record.text())
+        self.hex_view.setPlainText(record.hex_text())
+        pending = record.event is not None and record.decision == "pending"
+        self.allow_btn.setEnabled(pending)
+        self.drop_btn.setEnabled(pending)
+        self.replace_btn.setEnabled(pending)
+
+    def _selected_record(self):
+        row = self.packet_table.currentRow()
+        if row < 0 or row >= len(self.records):
+            return None
+        return self.records[row]
+
+    def resolve_packet(self, decision):
+        record = self._selected_record()
+        if not record or record.event is None:
+            QtWidgets.QMessageBox.information(self, "提示", "该包已经转发或不属于待处理队列。")
+            return
+        record.decision = decision
+        record.status = "已丢弃" if decision == "drop" else "已放行"
+        if decision == "drop":
+            for sock in (record.client, record.upstream):
+                if sock:
+                    try:
+                        sock.close()
+                    except OSError:
+                        pass
+        record.event.set()
+        self._update_record_row(record)
+
+    def replace_packet(self):
+        record = self._selected_record()
+        if not record or record.event is None:
+            QtWidgets.QMessageBox.information(self, "提示", "该包已经转发或不属于待处理队列。")
+            return
+        record.replacement = self.detail_text.toPlainText().encode("utf-8", errors="replace")
+        record.decision = "allow"
+        record.status = "已替换"
+        record.event.set()
+        self._update_record_row(record)
+
+    def _update_record_row(self, record):
+        for row, item in enumerate(self.records):
+            if item.id == record.id:
+                self.packet_table.item(row, 5).setText(record.status)
+                break
+
+    def clear_packets(self):
+        self.records.clear()
+        self.packet_table.setRowCount(0)
+        self.detail_text.clear()
+        self.hex_view.clear()
+
+
 # ---------------- 主窗口 ----------------
 class MainWindow(QtWidgets.QMainWindow):
     def __init__(self):
         super().__init__()
         self.bridge = Bridge()
         self.bridge.log.connect(self.append_log)
-        self.manager = TunnelManager(self.bridge.log.emit)
+        self.manager = TunnelManager(self.bridge.log.emit, self.bridge.packet.emit)
         self.settings = QtCore.QSettings("GeChuan", "GeChuan")
+        self.manager.load_policy(self._load_policy())
+        self.monitor_detached = None
 
         self.setWindowTitle(APP_NAME)
         self.setWindowIcon(app_icon())
@@ -437,6 +885,24 @@ class MainWindow(QtWidgets.QMainWindow):
         root.setContentsMargins(16, 16, 16, 16)
         root.setSpacing(12)
 
+        left = QtWidgets.QWidget()
+        left_layout = QtWidgets.QVBoxLayout(left)
+        left_layout.setContentsMargins(0, 0, 0, 0)
+        left_layout.setSpacing(12)
+
+        self.monitor_panel = MonitorPanel(self.manager, self.bridge)
+        self.monitor_panel.detachRequested.connect(self.detach_monitor)
+        self.monitor_panel.fullscreenRequested.connect(self.toggle_monitor_fullscreen)
+
+        splitter = QtWidgets.QSplitter(QtCore.Qt.Horizontal)
+        self.main_splitter = splitter
+        splitter.addWidget(left)
+        splitter.addWidget(self.monitor_panel)
+        splitter.setStretchFactor(0, 3)
+        splitter.setStretchFactor(1, 2)
+        self.monitor_panel.hide()
+        root.addWidget(splitter)
+
         # 顶部：设置齿轮、标题、IPv6 地址栏
         top = self._page_header("隔川")
         top.addSpacing(8)
@@ -450,14 +916,18 @@ class MainWindow(QtWidgets.QMainWindow):
         refresh_btn.clicked.connect(self.refresh_ipv6)
         top.addWidget(copy_btn)
         top.addWidget(refresh_btn)
-        root.addLayout(top)
+        left_layout.addLayout(top)
 
         # 按钮工具栏
         bar = QtWidgets.QHBoxLayout()
         self.add_btn = QtWidgets.QPushButton("＋ 添加转发规则")
         self.add_btn.setObjectName("primary")
         self.add_btn.clicked.connect(self.on_add)
+        self.monitor_btn = QtWidgets.QPushButton("端口监视器")
+        self.monitor_btn.setCheckable(True)
+        self.monitor_btn.clicked.connect(self.toggle_monitor)
         bar.addWidget(self.add_btn)
+        bar.addWidget(self.monitor_btn)
         bar.addSpacing(12)
 
         start_btn = QtWidgets.QPushButton("启动选中")
@@ -476,7 +946,7 @@ class MainWindow(QtWidgets.QMainWindow):
                   stop_all_btn, copy_addr_btn):
             bar.addWidget(b)
         bar.addStretch(1)
-        root.addLayout(bar)
+        left_layout.addLayout(bar)
 
         # 规则表格
         self.table = QtWidgets.QTableWidget(0, 4)
@@ -491,7 +961,7 @@ class MainWindow(QtWidgets.QMainWindow):
         header.setSectionResizeMode(0, QtWidgets.QHeaderView.Stretch)
         for i in (1, 2, 3):
             header.setSectionResizeMode(i, QtWidgets.QHeaderView.ResizeToContents)
-        root.addWidget(self.table, 1)
+        left_layout.addWidget(self.table, 1)
 
         # 日志
         log_frame = QtWidgets.QGroupBox("日志")
@@ -500,7 +970,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.logbox.setReadOnly(True)
         self.logbox.setMaximumBlockCount(2000)
         log_layout.addWidget(self.logbox)
-        root.addWidget(log_frame, 1)
+        left_layout.addWidget(log_frame, 1)
 
     def _build_settings_ui(self):
         root = QtWidgets.QVBoxLayout(self.settings_page)
@@ -678,6 +1148,56 @@ class MainWindow(QtWidgets.QMainWindow):
             self.autostart_check.blockSignals(False)
             QtWidgets.QMessageBox.warning(self, "设置失败", f"无法修改开机启动项：{e}")
 
+    def _load_policy(self):
+        raw = self.settings.value("policy", "")
+        if not raw:
+            return {}
+        try:
+            return json.loads(raw)
+        except Exception:
+            return {}
+
+    def _save_policy(self):
+        self.settings.setValue("policy", json.dumps(
+            self.manager.policy_payload(), ensure_ascii=False))
+
+    def toggle_monitor(self):
+        visible = self.monitor_btn.isChecked()
+        self.monitor_panel.setVisible(visible)
+        if visible:
+            self.monitor_panel.refresh_ports()
+
+    def detach_monitor(self):
+        if self.monitor_detached is not None:
+            self.monitor_detached.raise_()
+            self.monitor_detached.activateWindow()
+            return
+        self.monitor_parent = self.monitor_panel.parentWidget()
+        dlg = QtWidgets.QDialog(self)
+        dlg.setWindowTitle("隔川端口监视器")
+        dlg.resize(760, 780)
+        layout = QtWidgets.QVBoxLayout(dlg)
+        layout.setContentsMargins(0, 0, 0, 0)
+        self.monitor_panel.setParent(dlg)
+        layout.addWidget(self.monitor_panel)
+        self.monitor_detached = dlg
+        dlg.finished.connect(self.attach_monitor)
+        dlg.show()
+
+    def attach_monitor(self):
+        if self.monitor_detached is None:
+            return
+        self.monitor_panel.setParent(self.monitor_parent)
+        self.monitor_panel.show()
+        self.monitor_detached = None
+
+    def toggle_monitor_fullscreen(self):
+        target = self.monitor_detached or self
+        if target.isFullScreen():
+            target.showNormal()
+        else:
+            target.showFullScreen()
+
     def _update_network_settings(self):
         available = bool(self.manager.ipv6)
         self.network_status_label.setText("可用" if available else "不可用")
@@ -766,6 +1286,7 @@ class MainWindow(QtWidgets.QMainWindow):
     # ---- 表格刷新（保留选中） ----
     def _refresh_table(self):
         selected = self._selected_ep()
+        self.monitor_panel.refresh_ports()
         self.table.setSortingEnabled(False)
         self.table.setRowCount(0)
         for ep, rule in sorted(self.manager.rules.items()):
@@ -788,6 +1309,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.table.setSortingEnabled(True)
 
     def closeEvent(self, event):
+        self._save_policy()
         self.manager.stop_all()
         event.accept()
 
