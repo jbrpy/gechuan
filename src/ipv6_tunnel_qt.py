@@ -25,7 +25,7 @@ from PySide6 import QtCore, QtGui, QtWidgets
 if sys.platform == "win32":
     import winreg
 
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.2.1"
 APP_NAME = "隔川 IPv6 转发工具"
 LISTEN_HOST = "::"
 FIREWALL_PREFIX = "IPv6Tunnel_"
@@ -552,58 +552,16 @@ class MonitorPanel(QtWidgets.QWidget):
         self.fullscreen_btn = QtWidgets.QPushButton("全屏")
         self.detach_btn = QtWidgets.QPushButton("弹出窗口")
         self.clear_btn = QtWidgets.QPushButton("清空记录")
+        self.options_btn = QtWidgets.QPushButton("其他选项")
         self.fullscreen_btn.clicked.connect(self.fullscreenRequested.emit)
         self.detach_btn.clicked.connect(self.detachRequested.emit)
         self.clear_btn.clicked.connect(self.clear_packets)
+        self.options_btn.clicked.connect(self.open_options_dialog)
         header.addWidget(self.fullscreen_btn)
         header.addWidget(self.detach_btn)
         header.addWidget(self.clear_btn)
+        header.addWidget(self.options_btn)
         root.addLayout(header)
-
-        policy = QtWidgets.QGroupBox("拦截策略")
-        policy_layout = QtWidgets.QVBoxLayout(policy)
-        self.monitor_check = QtWidgets.QCheckBox("启用流量监视")
-        self.global_block_check = QtWidgets.QCheckBox("全局拦截所有入站连接")
-        self.hold_check = QtWidgets.QCheckBox("手动拦截入站数据包（等待放行/丢弃/替换）")
-        self.monitor_check.toggled.connect(self._on_monitor_toggled)
-        self.global_block_check.toggled.connect(self._on_global_block)
-        self.hold_check.toggled.connect(self._on_hold_toggled)
-        policy_layout.addWidget(self.monitor_check)
-        policy_layout.addWidget(self.global_block_check)
-        policy_layout.addWidget(self.hold_check)
-
-        port_row = QtWidgets.QHBoxLayout()
-        self.port_combo = QtWidgets.QComboBox()
-        self.port_combo.currentTextChanged.connect(self._refresh_port_block)
-        self.port_block_check = QtWidgets.QCheckBox("拦截选中端口")
-        self.port_block_check.toggled.connect(self._on_port_block)
-        port_row.addWidget(QtWidgets.QLabel("端口："))
-        port_row.addWidget(self.port_combo, 1)
-        port_row.addWidget(self.port_block_check)
-        policy_layout.addLayout(port_row)
-
-        black_row = QtWidgets.QHBoxLayout()
-        self.ip_edit = QtWidgets.QLineEdit()
-        self.ip_edit.setPlaceholderText("输入要拉黑的 IPv6 / IPv4，例如 240e:xxxx::1")
-        self.blacklist_port_combo = QtWidgets.QComboBox()
-        self.add_blacklist_btn = QtWidgets.QPushButton("加入黑名单")
-        self.add_blacklist_btn.clicked.connect(self.add_blacklist)
-        black_row.addWidget(self.ip_edit, 1)
-        black_row.addWidget(self.blacklist_port_combo)
-        black_row.addWidget(self.add_blacklist_btn)
-        policy_layout.addLayout(black_row)
-        root.addWidget(policy)
-
-        self.blacklist_table = QtWidgets.QTableWidget(0, 3)
-        self.blacklist_table.setHorizontalHeaderLabels(["IP", "拦截端口", "规则"])
-        self.blacklist_table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectRows)
-        self.blacklist_table.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
-        self.blacklist_table.verticalHeader().setVisible(False)
-        self.blacklist_table.setAlternatingRowColors(True)
-        remove_black_btn = QtWidgets.QPushButton("删除选中黑名单")
-        remove_black_btn.clicked.connect(self.remove_blacklist)
-        root.addWidget(self.blacklist_table, 1)
-        root.addWidget(remove_black_btn)
 
         self.packet_table = QtWidgets.QTableWidget(0, 7)
         self.packet_table.setHorizontalHeaderLabels(
@@ -614,7 +572,15 @@ class MonitorPanel(QtWidgets.QWidget):
         self.packet_table.setAlternatingRowColors(True)
         self.packet_table.currentCellChanged.connect(
             lambda row, _col, _r, _c: self.select_packet(row))
-        root.addWidget(self.packet_table, 2)
+        packet_header = self.packet_table.horizontalHeader()
+        packet_header.setSectionResizeMode(0, QtWidgets.QHeaderView.ResizeToContents)
+        packet_header.setSectionResizeMode(1, QtWidgets.QHeaderView.ResizeToContents)
+        packet_header.setSectionResizeMode(2, QtWidgets.QHeaderView.Stretch)
+        packet_header.setSectionResizeMode(3, QtWidgets.QHeaderView.ResizeToContents)
+        packet_header.setSectionResizeMode(4, QtWidgets.QHeaderView.ResizeToContents)
+        packet_header.setSectionResizeMode(5, QtWidgets.QHeaderView.ResizeToContents)
+        packet_header.setSectionResizeMode(6, QtWidgets.QHeaderView.Stretch)
+        root.addWidget(self.packet_table, 5)
 
         detail = QtWidgets.QGroupBox("包详情 / 编辑")
         detail_layout = QtWidgets.QVBoxLayout(detail)
@@ -639,10 +605,75 @@ class MonitorPanel(QtWidgets.QWidget):
         action_row.addWidget(self.drop_btn)
         action_row.addWidget(self.replace_btn)
         detail_layout.addLayout(action_row)
-        root.addWidget(detail, 2)
+        root.addWidget(detail, 1)
 
+        self.options_dlg = None
+        self._build_options_dialog()
         self.refresh_policy_ui()
         self.refresh_ports()
+
+    def _build_options_dialog(self):
+        self.options_dlg = QtWidgets.QDialog(self)
+        self.options_dlg.setWindowTitle("监视器其他选项")
+        self.options_dlg.resize(580, 640)
+        layout = QtWidgets.QVBoxLayout(self.options_dlg)
+        layout.setContentsMargins(16, 16, 16, 16)
+        layout.setSpacing(12)
+
+        policy = QtWidgets.QGroupBox("拦截策略")
+        policy_layout = QtWidgets.QVBoxLayout(policy)
+        self.monitor_check = QtWidgets.QCheckBox("启用流量监视")
+        self.global_block_check = QtWidgets.QCheckBox("全局拦截所有入站连接")
+        self.hold_check = QtWidgets.QCheckBox("手动拦截入站数据包（等待放行/丢弃/替换）")
+        self.monitor_check.toggled.connect(self._on_monitor_toggled)
+        self.global_block_check.toggled.connect(self._on_global_block)
+        self.hold_check.toggled.connect(self._on_hold_toggled)
+        policy_layout.addWidget(self.monitor_check)
+        policy_layout.addWidget(self.global_block_check)
+        policy_layout.addWidget(self.hold_check)
+
+        port_row = QtWidgets.QHBoxLayout()
+        self.port_combo = QtWidgets.QComboBox()
+        self.port_combo.currentTextChanged.connect(self._refresh_port_block)
+        self.port_block_check = QtWidgets.QCheckBox("拦截选中端口")
+        self.port_block_check.toggled.connect(self._on_port_block)
+        port_row.addWidget(QtWidgets.QLabel("端口："))
+        port_row.addWidget(self.port_combo, 1)
+        port_row.addWidget(self.port_block_check)
+        policy_layout.addLayout(port_row)
+        layout.addWidget(policy)
+
+        blacklist = QtWidgets.QGroupBox("IP 黑名单")
+        blacklist_layout = QtWidgets.QVBoxLayout(blacklist)
+        black_row = QtWidgets.QHBoxLayout()
+        self.ip_edit = QtWidgets.QLineEdit()
+        self.ip_edit.setPlaceholderText("输入要拉黑的 IPv6 / IPv4，例如 240e:xxxx::1")
+        self.blacklist_port_combo = QtWidgets.QComboBox()
+        self.add_blacklist_btn = QtWidgets.QPushButton("加入黑名单")
+        self.add_blacklist_btn.clicked.connect(self.add_blacklist)
+        black_row.addWidget(self.ip_edit, 1)
+        black_row.addWidget(self.blacklist_port_combo)
+        black_row.addWidget(self.add_blacklist_btn)
+        blacklist_layout.addLayout(black_row)
+
+        self.blacklist_table = QtWidgets.QTableWidget(0, 3)
+        self.blacklist_table.setHorizontalHeaderLabels(["IP", "拦截端口", "规则"])
+        self.blacklist_table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectRows)
+        self.blacklist_table.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
+        self.blacklist_table.verticalHeader().setVisible(False)
+        self.blacklist_table.setAlternatingRowColors(True)
+        remove_black_btn = QtWidgets.QPushButton("删除选中黑名单")
+        remove_black_btn.clicked.connect(self.remove_blacklist)
+        blacklist_layout.addWidget(self.blacklist_table, 1)
+        blacklist_layout.addWidget(remove_black_btn)
+        layout.addWidget(blacklist, 1)
+
+    def open_options_dialog(self):
+        if self.options_dlg is None:
+            self._build_options_dialog()
+        self.options_dlg.show()
+        self.options_dlg.raise_()
+        self.options_dlg.activateWindow()
 
     def refresh_ports(self):
         current = self.port_combo.currentText()
@@ -898,8 +929,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.main_splitter = splitter
         splitter.addWidget(left)
         splitter.addWidget(self.monitor_panel)
-        splitter.setStretchFactor(0, 3)
-        splitter.setStretchFactor(1, 2)
+        splitter.setStretchFactor(0, 2)
+        splitter.setStretchFactor(1, 3)
         self.monitor_panel.hide()
         root.addWidget(splitter)
 

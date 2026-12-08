@@ -1,6 +1,6 @@
 ; 隔川 IPv6 转发工具 - Inno Setup 安装脚本
 #define MyAppName "隔川 IPv6 转发工具"
-#define MyAppVersion "1.2.0"
+#define MyAppVersion "1.2.1"
 #define MyAppPublisher "jbrpy"
 #define MyAppExe "GeChuan.exe"
 
@@ -13,7 +13,7 @@ DefaultDirName={autopf}\GeChuan
 DefaultGroupName={#MyAppName}
 PrivilegesRequired=admin
 OutputDir=..\installer_output
-OutputBaseFilename=GeChuan-Setup-1.2.0
+OutputBaseFilename=GeChuan-Setup-1.2.1
 Compression=lzma2
 SolidCompression=yes
 ArchitecturesAllowed=x64compatible
