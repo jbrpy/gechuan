@@ -6,6 +6,7 @@ set PY=C:\Users\Administrator\AppData\Local\Programs\Python\Python313\python.exe
 
 echo [0/3] 生成应用图标...
 %PY% assets\make_icon.py
+%PY% assets\make_checkmark.py
 if errorlevel 1 (echo 图标生成失败 & exit /b 1)
 
 echo [1/3] PyInstaller 打包...

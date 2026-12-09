@@ -25,7 +25,7 @@ from PySide6 import QtCore, QtGui, QtWidgets
 if sys.platform == "win32":
     import winreg
 
-APP_VERSION = "1.3.1"
+APP_VERSION = "1.3.2"
 MIN_WINDOWS_BUILD = 17763  # Windows 10 1809，Qt 6.12 官方支持的最低 Win10 版本
 APP_NAME = "隔川 IPv6 转发工具"
 LISTEN_HOST = "::"
@@ -1403,38 +1403,38 @@ def _apply_style(app):
         QLabel#errorTitle { font-size: 24px; font-weight: 700; color: #b91c1c; }
 
         QToolButton#navButton {
-            border: 1px solid #dbe3ee; border-radius: 10px; background: #ffffff;
-            color: #334155; font-family: "Segoe UI Symbol"; font-size: 22px;
-            min-width: 38px; max-width: 38px; min-height: 38px; max-height: 38px;
+            border: none; border-radius: 12px; background: #eaf1ff; color: #1d4ed8;
+            font-family: "Segoe UI Symbol"; font-size: 21px; font-weight: 600;
+            min-width: 40px; max-width: 40px; min-height: 40px; max-height: 40px;
         }
-        QToolButton#navButton:hover { background: #eaf1ff; border-color: #2563eb; color: #1d4ed8; }
-        QToolButton#navButton:pressed { background: #dbeafe; }
+        QToolButton#navButton:hover { background: #dbeafe; color: #1e40af; }
+        QToolButton#navButton:pressed { background: #bfdbfe; }
 
         QPushButton {
-            font-size: 13px; font-weight: 500; min-height: 24px; padding: 8px 14px;
-            border: 1px solid #dbe3ee; border-radius: 9px; background: #ffffff; color: #1e293b;
+            font-size: 13px; font-weight: 600; min-height: 24px; padding: 8px 14px;
+            border: none; border-radius: 10px; background: #64748b; color: #ffffff;
         }
-        QPushButton:hover { background: #f8fafc; border-color: #cbd5e1; }
-        QPushButton:pressed { background: #e2e8f0; }
-        QPushButton:disabled { background: #f1f5f9; color: #94a3b8; border-color: #e2e8f0; }
-        QPushButton#primary {
-            background: qlineargradient(x1: 0, y1: 0, x2: 0, y2: 1, stop: 0 #3b82f6, stop: 1 #1d4ed8);
-            border: none; color: #ffffff; font-weight: 600;
-        }
-        QPushButton#primary:hover { background: #2563eb; }
-        QPushButton#primary:pressed { background: #1e40af; }
-        QPushButton#success { background: #16a34a; border: 1px solid #15803d; color: #ffffff; font-weight: 600; }
+        QPushButton:hover { background: #475569; }
+        QPushButton:pressed { background: #334155; }
+        QPushButton:disabled { background: #e2e8f0; color: #94a3b8; }
+        QPushButton#primary { background: #2563eb; color: #ffffff; }
+        QPushButton#primary:hover { background: #1d4ed8; }
+        QPushButton#primary:pressed { background: #1e3a8a; }
+        QPushButton#success { background: #16a34a; color: #ffffff; }
         QPushButton#success:hover { background: #15803d; }
         QPushButton#success:pressed { background: #14532d; }
-        QPushButton#warning { background: #fffbeb; border: 1px solid #fcd34d; color: #b45309; }
-        QPushButton#warning:hover { background: #fef3c7; border-color: #f59e0b; }
-        QPushButton#danger { background: #ffffff; border: 1px solid #fecaca; color: #dc2626; }
-        QPushButton#danger:hover { background: #fef2f2; border-color: #f87171; }
-        QPushButton#ghost { background: #ffffff; border: 1px solid #e2e8f0; color: #334155; }
-        QPushButton#ghost:hover { background: #f1f5f9; border-color: #cbd5e1; }
-        QPushButton#checkable { background: #ffffff; border: 1px solid #dbe3ee; color: #334155; }
+        QPushButton#warning { background: #f59e0b; color: #ffffff; }
+        QPushButton#warning:hover { background: #d97706; }
+        QPushButton#warning:pressed { background: #b45309; }
+        QPushButton#danger { background: #ef4444; color: #ffffff; }
+        QPushButton#danger:hover { background: #dc2626; }
+        QPushButton#danger:pressed { background: #b91c1c; }
+        QPushButton#ghost { background: #64748b; color: #ffffff; }
+        QPushButton#ghost:hover { background: #475569; }
+        QPushButton#ghost:pressed { background: #334155; }
+        QPushButton#checkable { background: #64748b; color: #ffffff; }
         QPushButton#checkable:checked, QPushButton#checkable:on {
-            background: #dbeafe; border-color: #2563eb; color: #1d4ed8; font-weight: 600;
+            background: #2563eb; color: #ffffff; font-weight: 700;
         }
 
         QLineEdit {
@@ -1481,20 +1481,24 @@ def _apply_style(app):
         }
 
         QListWidget#settingsNav {
-            border: 1px solid #e2e8f0; border-radius: 12px; background: #ffffff;
-            padding: 8px; outline: none; font-size: 14px;
+            background: transparent; border: none; padding: 4px; outline: none; font-size: 14px;
         }
-        QListWidget#settingsNav::item { padding: 11px 12px; border-radius: 8px; margin: 2px 0; }
-        QListWidget#settingsNav::item:hover { background: #f1f5f9; }
-        QListWidget#settingsNav::item:selected { background: #e0e7ff; color: #1d4ed8; font-weight: 600; }
+        QListWidget#settingsNav::item {
+            background: #eef2f7; color: #334155; border-radius: 10px;
+            padding: 12px 14px; margin: 5px 2px;
+        }
+        QListWidget#settingsNav::item:hover { background: #e0e7ff; color: #1d4ed8; }
+        QListWidget#settingsNav::item:selected { background: #2563eb; color: #ffffff; font-weight: 700; }
 
-        QCheckBox { font-size: 13px; spacing: 9px; padding: 5px 2px; }
+        QCheckBox { font-size: 13px; spacing: 10px; padding: 5px 2px; }
         QCheckBox::indicator {
-            width: 18px; height: 18px; border: 1.5px solid #cbd5e1; border-radius: 5px; background: #ffffff;
+            width: 20px; height: 20px; border: 1.5px solid #cbd5e1; border-radius: 6px; background: #ffffff;
         }
-        QCheckBox::indicator:hover { border-color: #94a3b8; }
-        QCheckBox::indicator:checked { background: #2563eb; border-color: #2563eb; image: url("__CHECKMARK__"); }
-        QCheckBox::indicator:disabled { background: #f1f5f9; border-color: #e2e8f0; }
+        QCheckBox::indicator:hover { border-color: #2563eb; background: #f8fafc; }
+        QCheckBox::indicator:checked {
+            background: #2563eb; border: none; image: url("__CHECKMARK__");
+        }
+        QCheckBox::indicator:disabled { background: #e2e8f0; border-color: #cbd5e1; }
 
         QGroupBox {
             font-weight: 600; border: 1px solid #e2e8f0; border-radius: 12px;
