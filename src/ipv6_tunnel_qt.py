@@ -25,7 +25,7 @@ from PySide6 import QtCore, QtGui, QtWidgets
 if sys.platform == "win32":
     import winreg
 
-APP_VERSION = "1.3.0"
+APP_VERSION = "1.3.1"
 MIN_WINDOWS_BUILD = 17763  # Windows 10 1809，Qt 6.12 官方支持的最低 Win10 版本
 APP_NAME = "隔川 IPv6 转发工具"
 LISTEN_HOST = "::"
@@ -43,7 +43,9 @@ def resource_path(rel):
     for base in bases:
         if not base:
             continue
-        for cand in (base, os.path.join(base, "_internal")):
+        for cand in (base, os.path.join(base, "..", "assets"),
+                     os.path.join(base, "_internal"),
+                     os.path.join(base, "_internal", "assets")):
             p = os.path.join(cand, rel)
             if os.path.exists(p):
                 return p
@@ -498,6 +500,7 @@ class AddDialog(QtWidgets.QDialog):
         btns = QtWidgets.QDialogButtonBox(
             QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel)
         btns.button(QtWidgets.QDialogButtonBox.Ok).setText("添加并启动")
+        btns.button(QtWidgets.QDialogButtonBox.Ok).setObjectName("primary")
         btns.button(QtWidgets.QDialogButtonBox.Cancel).setText("取消")
         btns.accepted.connect(self.validate_and_accept)
         btns.rejected.connect(self.reject)
@@ -554,6 +557,8 @@ class MonitorPanel(QtWidgets.QWidget):
         self.detach_btn = QtWidgets.QPushButton("弹出窗口")
         self.clear_btn = QtWidgets.QPushButton("清空记录")
         self.options_btn = QtWidgets.QPushButton("其他选项")
+        for btn in (self.fullscreen_btn, self.detach_btn, self.clear_btn, self.options_btn):
+            btn.setObjectName("ghost")
         self.fullscreen_btn.clicked.connect(self.fullscreenRequested.emit)
         self.detach_btn.clicked.connect(self.detachRequested.emit)
         self.clear_btn.clicked.connect(self.clear_packets)
@@ -598,6 +603,9 @@ class MonitorPanel(QtWidgets.QWidget):
         self.allow_btn = QtWidgets.QPushButton("放行")
         self.drop_btn = QtWidgets.QPushButton("丢弃")
         self.replace_btn = QtWidgets.QPushButton("替换并放行")
+        self.allow_btn.setObjectName("success")
+        self.drop_btn.setObjectName("danger")
+        self.replace_btn.setObjectName("primary")
         self.allow_btn.clicked.connect(lambda: self.resolve_packet("allow"))
         self.drop_btn.clicked.connect(lambda: self.resolve_packet("drop"))
         self.replace_btn.clicked.connect(self.replace_packet)
@@ -651,6 +659,7 @@ class MonitorPanel(QtWidgets.QWidget):
         self.ip_edit.setPlaceholderText("输入要拉黑的 IPv6 / IPv4，例如 240e:xxxx::1")
         self.blacklist_port_combo = QtWidgets.QComboBox()
         self.add_blacklist_btn = QtWidgets.QPushButton("加入黑名单")
+        self.add_blacklist_btn.setObjectName("danger")
         self.add_blacklist_btn.clicked.connect(self.add_blacklist)
         black_row.addWidget(self.ip_edit, 1)
         black_row.addWidget(self.blacklist_port_combo)
@@ -664,6 +673,7 @@ class MonitorPanel(QtWidgets.QWidget):
         self.blacklist_table.verticalHeader().setVisible(False)
         self.blacklist_table.setAlternatingRowColors(True)
         remove_black_btn = QtWidgets.QPushButton("删除选中黑名单")
+        remove_black_btn.setObjectName("danger")
         remove_black_btn.clicked.connect(self.remove_blacklist)
         blacklist_layout.addWidget(self.blacklist_table, 1)
         blacklist_layout.addWidget(remove_black_btn)
@@ -951,8 +961,10 @@ class MainWindow(QtWidgets.QMainWindow):
         self.ipv6_edit.setReadOnly(True)
         top.addWidget(self.ipv6_edit, 1)
         copy_btn = QtWidgets.QPushButton("复制")
+        copy_btn.setObjectName("ghost")
         copy_btn.clicked.connect(self.copy_ipv6)
         refresh_btn = QtWidgets.QPushButton("刷新检测")
+        refresh_btn.setObjectName("ghost")
         refresh_btn.clicked.connect(self.refresh_ipv6)
         top.addWidget(copy_btn)
         top.addWidget(refresh_btn)
@@ -960,11 +972,13 @@ class MainWindow(QtWidgets.QMainWindow):
 
         # 按钮工具栏
         bar = QtWidgets.QHBoxLayout()
+        bar.setSpacing(8)
         self.add_btn = QtWidgets.QPushButton("＋ 添加转发规则")
         self.add_btn.setObjectName("primary")
         self.add_btn.clicked.connect(self.on_add)
         self.monitor_btn = QtWidgets.QPushButton("端口监视器")
         self.monitor_btn.setCheckable(True)
+        self.monitor_btn.setObjectName("checkable")
         self.monitor_btn.clicked.connect(self.toggle_monitor)
         bar.addWidget(self.add_btn)
         bar.addWidget(self.monitor_btn)
@@ -976,6 +990,12 @@ class MainWindow(QtWidgets.QMainWindow):
         start_all_btn = QtWidgets.QPushButton("全部启动")
         stop_all_btn = QtWidgets.QPushButton("全部停止")
         copy_addr_btn = QtWidgets.QPushButton("复制公网地址")
+        start_btn.setObjectName("success")
+        start_all_btn.setObjectName("success")
+        stop_btn.setObjectName("warning")
+        stop_all_btn.setObjectName("warning")
+        del_btn.setObjectName("danger")
+        copy_addr_btn.setObjectName("ghost")
         start_btn.clicked.connect(lambda: self.on_toggle(True))
         stop_btn.clicked.connect(lambda: self.on_toggle(False))
         del_btn.clicked.connect(self.on_remove)
@@ -1078,6 +1098,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.network_address_edit.setReadOnly(True)
         form.addRow("公网地址：", self.network_address_edit)
         detect_btn = QtWidgets.QPushButton("重新检测 IPv6")
+        detect_btn.setObjectName("primary")
         detect_btn.clicked.connect(self.refresh_ipv6)
         form.addRow("", detect_btn)
         layout.addWidget(group)
@@ -1366,64 +1387,142 @@ class MainWindow(QtWidgets.QMainWindow):
 
 def _apply_style(app):
     app.setStyle("Fusion")
+    app.setFont(QtGui.QFont("Microsoft YaHei UI", 10))
+    checkmark = QtCore.QDir.fromNativeSeparators(resource_path("checkmark.png"))
     app.setStyleSheet("""
-        QMainWindow, QDialog, QStackedWidget, QWidget { background: #f5f6f8; }
-        QLabel { color: #1f2430; }
-        QLabel#pageTitle { font-size: 20px; font-weight: 700; }
+        * { font-family: "Microsoft YaHei UI", "Segoe UI", sans-serif; }
+        QMainWindow, QDialog, QStackedWidget, QWidget { background: #f3f6fb; color: #0f172a; }
+        QLabel { color: #1e293b; font-size: 13px; }
+        QLabel#pageTitle { font-size: 21px; font-weight: 700; color: #0f172a; letter-spacing: 0.2px; }
         QLabel#hint { color: #64748b; font-size: 12px; }
         QLabel#errorIcon {
-            background: #fee2e2; color: #dc2626; border-radius: 30px;
-            font-size: 36px; font-weight: 700; min-width: 60px; max-width: 60px;
-            min-height: 60px; max-height: 60px;
+            background: #fee2e2; color: #dc2626; border-radius: 32px;
+            font-size: 36px; font-weight: 700; min-width: 64px; max-width: 64px;
+            min-height: 64px; max-height: 64px;
         }
         QLabel#errorTitle { font-size: 24px; font-weight: 700; color: #b91c1c; }
+
         QToolButton#navButton {
-            border: 1px solid #d0d4dc; border-radius: 9px; background: #ffffff;
+            border: 1px solid #dbe3ee; border-radius: 10px; background: #ffffff;
             color: #334155; font-family: "Segoe UI Symbol"; font-size: 22px;
-            min-width: 36px; max-width: 36px; min-height: 36px; max-height: 36px;
+            min-width: 38px; max-width: 38px; min-height: 38px; max-height: 38px;
         }
-        QToolButton#navButton:hover { background: #eaf1ff; border-color: #2563eb; }
+        QToolButton#navButton:hover { background: #eaf1ff; border-color: #2563eb; color: #1d4ed8; }
+        QToolButton#navButton:pressed { background: #dbeafe; }
+
         QPushButton {
-            padding: 8px 14px; border-radius: 8px;
-            border: 1px solid #d0d4dc; background: #ffffff; color: #1f2430;
-            font-size: 13px;
+            font-size: 13px; font-weight: 500; min-height: 24px; padding: 8px 14px;
+            border: 1px solid #dbe3ee; border-radius: 9px; background: #ffffff; color: #1e293b;
         }
-        QPushButton:hover { background: #eef2f8; }
+        QPushButton:hover { background: #f8fafc; border-color: #cbd5e1; }
+        QPushButton:pressed { background: #e2e8f0; }
+        QPushButton:disabled { background: #f1f5f9; color: #94a3b8; border-color: #e2e8f0; }
         QPushButton#primary {
-            background: #2563eb; color: #ffffff; border: none; font-weight: 600;
+            background: qlineargradient(x1: 0, y1: 0, x2: 0, y2: 1, stop: 0 #3b82f6, stop: 1 #1d4ed8);
+            border: none; color: #ffffff; font-weight: 600;
         }
-        QPushButton#primary:hover { background: #1d4ed8; }
+        QPushButton#primary:hover { background: #2563eb; }
+        QPushButton#primary:pressed { background: #1e40af; }
+        QPushButton#success { background: #16a34a; border: 1px solid #15803d; color: #ffffff; font-weight: 600; }
+        QPushButton#success:hover { background: #15803d; }
+        QPushButton#success:pressed { background: #14532d; }
+        QPushButton#warning { background: #fffbeb; border: 1px solid #fcd34d; color: #b45309; }
+        QPushButton#warning:hover { background: #fef3c7; border-color: #f59e0b; }
+        QPushButton#danger { background: #ffffff; border: 1px solid #fecaca; color: #dc2626; }
+        QPushButton#danger:hover { background: #fef2f2; border-color: #f87171; }
+        QPushButton#ghost { background: #ffffff; border: 1px solid #e2e8f0; color: #334155; }
+        QPushButton#ghost:hover { background: #f1f5f9; border-color: #cbd5e1; }
+        QPushButton#checkable { background: #ffffff; border: 1px solid #dbe3ee; color: #334155; }
+        QPushButton#checkable:checked, QPushButton#checkable:on {
+            background: #dbeafe; border-color: #2563eb; color: #1d4ed8; font-weight: 600;
+        }
+
         QLineEdit {
-            padding: 8px 10px; border: 1px solid #c8cdd6; border-radius: 8px;
-            background: #ffffff; font-size: 13px;
+            padding: 8px 11px; border: 1px solid #cbd5e1; border-radius: 9px;
+            background: #ffffff; font-size: 13px; selection-background-color: #dbeafe;
         }
-        QLineEdit:focus { border: 1px solid #2563eb; }
+        QLineEdit:focus { border: 1.5px solid #2563eb; }
+        QLineEdit:read-only { background: #f8fafc; color: #475569; }
+        QPlainTextEdit {
+            border: 1px solid #e2e8f0; border-radius: 9px; background: #ffffff; font-size: 13px;
+            selection-background-color: #dbeafe;
+        }
+        QPlainTextEdit:focus { border-color: #2563eb; }
+
+        QComboBox {
+            padding: 8px 34px 8px 11px; border: 1px solid #cbd5e1; border-radius: 9px;
+            background: #ffffff; font-size: 13px; min-height: 22px;
+        }
+        QComboBox:hover { border-color: #cbd5e1; }
+        QComboBox:focus { border-color: #2563eb; }
+        QComboBox::drop-down {
+            subcontrol-origin: padding; subcontrol-position: right center; width: 28px; border: none;
+            border-top-right-radius: 9px; border-bottom-right-radius: 9px;
+        }
+        QComboBox::down-arrow {
+            width: 0; height: 0; border-left: 5px solid transparent; border-right: 5px solid transparent;
+            border-top: 6px solid #64748b;
+        }
+        QComboBox QAbstractItemView {
+            background: #ffffff; border: 1px solid #e2e8f0; border-radius: 8px; padding: 4px;
+            selection-background-color: #dbeafe; selection-color: #0f172a;
+        }
+
         QTableWidget {
-            border: 1px solid #e0e3ea; border-radius: 10px; background: #ffffff;
-            gridline-color: #eceff3; font-size: 13px;
+            border: 1px solid #e2e8f0; border-radius: 12px; background: #ffffff;
+            alternate-background-color: #f8fafc; gridline-color: #edf1f7; font-size: 13px;
         }
+        QTableWidget::item { padding: 8px 10px; }
+        QTableWidget::item:hover { background: #f1f5f9; }
+        QTableWidget::item:selected { background: #dbeafe; color: #0f172a; }
         QHeaderView::section {
-            background: #eef1f5; padding: 8px; border: none;
-            border-right: 1px solid #e0e3ea; font-weight: 600;
+            background: #f1f5f9; padding: 9px 10px; border: none; border-bottom: 1px solid #e2e8f0;
+            border-right: 1px solid #edf1f7; font-weight: 600; color: #334155;
         }
-        QTableWidget::item:selected { background: #dbeafe; color: #1f2430; }
+
         QListWidget#settingsNav {
-            border: 1px solid #e0e3ea; border-radius: 10px; background: #ffffff;
+            border: 1px solid #e2e8f0; border-radius: 12px; background: #ffffff;
             padding: 8px; outline: none; font-size: 14px;
         }
-        QListWidget#settingsNav::item { padding: 12px; border-radius: 7px; }
-        QListWidget#settingsNav::item:selected { background: #2563eb; color: #ffffff; }
-        QCheckBox { font-size: 14px; spacing: 8px; padding: 4px; }
-        QCheckBox::indicator { width: 18px; height: 18px; }
+        QListWidget#settingsNav::item { padding: 11px 12px; border-radius: 8px; margin: 2px 0; }
+        QListWidget#settingsNav::item:hover { background: #f1f5f9; }
+        QListWidget#settingsNav::item:selected { background: #e0e7ff; color: #1d4ed8; font-weight: 600; }
+
+        QCheckBox { font-size: 13px; spacing: 9px; padding: 5px 2px; }
+        QCheckBox::indicator {
+            width: 18px; height: 18px; border: 1.5px solid #cbd5e1; border-radius: 5px; background: #ffffff;
+        }
+        QCheckBox::indicator:hover { border-color: #94a3b8; }
+        QCheckBox::indicator:checked { background: #2563eb; border-color: #2563eb; image: url("__CHECKMARK__"); }
+        QCheckBox::indicator:disabled { background: #f1f5f9; border-color: #e2e8f0; }
+
         QGroupBox {
-            font-weight: 600; border: 1px solid #e0e3ea; border-radius: 10px;
-            margin-top: 10px; padding-top: 12px; background: #ffffff;
+            font-weight: 600; border: 1px solid #e2e8f0; border-radius: 12px;
+            margin-top: 12px; padding-top: 14px; background: #ffffff; color: #334155;
         }
         QGroupBox::title { subcontrol-origin: margin; left: 12px; padding: 0 6px; }
-        QPlainTextEdit { border: 1px solid #e0e3ea; border-radius: 8px; background: #ffffff; }
+
+        QSplitter::handle { background: #e2e8f0; border-radius: 3px; margin: 4px 2px; }
+        QSplitter::handle:horizontal { width: 6px; }
+        QSplitter::handle:vertical { height: 6px; }
+
+        QScrollBar:vertical { background: transparent; width: 10px; margin: 2px; }
+        QScrollBar::handle:vertical { background: #cbd5e1; border-radius: 5px; min-height: 28px; }
+        QScrollBar::handle:vertical:hover { background: #94a3b8; }
+        QScrollBar:horizontal { background: transparent; height: 10px; margin: 2px; }
+        QScrollBar::handle:horizontal { background: #cbd5e1; border-radius: 5px; min-width: 28px; }
+        QScrollBar::handle:horizontal:hover { background: #94a3b8; }
+        QScrollBar::add-line, QScrollBar::sub-line { width: 0; height: 0; border: none; background: transparent; }
+        QScrollBar::add-page, QScrollBar::sub-page { background: transparent; }
+
+        QToolTip { background: #0f172a; color: #ffffff; border: none; border-radius: 6px; padding: 6px 8px; }
+        QMenuBar { background: #ffffff; color: #1e293b; }
+        QMenu { background: #ffffff; border: 1px solid #e2e8f0; border-radius: 10px; padding: 6px; }
+        QMenu::item { padding: 8px 18px; border-radius: 6px; }
+        QMenu::item:selected { background: #dbeafe; color: #1d4ed8; }
         QFormLayout { font-size: 13px; }
         QScrollArea { border: none; }
-    """)
+    """.replace("__CHECKMARK__", checkmark))
 
 
 def main():

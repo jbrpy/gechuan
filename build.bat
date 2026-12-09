@@ -20,6 +20,7 @@ echo [1/3] PyInstaller 打包...
   --exclude-module PySide6.QtWebEngineCore ^
   --exclude-module PySide6.QtWebEngineWidgets ^
   --add-data "assets\app.ico;." ^
+  --add-data "assets\checkmark.png;." ^
   --distpath dist --workpath build src\ipv6_tunnel_qt.py
 if errorlevel 1 (echo PyInstaller 打包失败 & exit /b 1)
 
