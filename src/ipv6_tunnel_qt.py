@@ -20,12 +20,12 @@ import subprocess
 import sys
 import threading
 
-from PySide6 import QtCore, QtGui, QtWidgets
+from PySide6 import QtCore, QtGui, QtWidgets, QtNetwork
 
 if sys.platform == "win32":
     import winreg
 
-APP_VERSION = "1.4.0"
+APP_VERSION = "1.4.1"
 MIN_WINDOWS_BUILD = 17763  # Windows 10 1809，Qt 6.12 官方支持的最低 Win10 版本
 APP_NAME = "隔川 IPv6 转发工具"
 LISTEN_HOST = "::"
@@ -1770,7 +1770,7 @@ def main():
     _apply_style(app)
 
     # 单实例：已有隔川在运行时，只向后台实例发送“显示主窗口”信号。
-    socket = QtCore.QLocalSocket()
+    socket = QtNetwork.QLocalSocket()
     socket.connectToServer(LOCAL_SERVER_NAME)
     if socket.waitForConnected(200):
         socket.write(b"show")
@@ -1779,8 +1779,8 @@ def main():
         socket.disconnectFromServer()
         return
 
-    QtCore.QLocalServer.removeServer(LOCAL_SERVER_NAME)
-    local_server = QtCore.QLocalServer()
+    QtNetwork.QLocalServer.removeServer(LOCAL_SERVER_NAME)
+    local_server = QtNetwork.QLocalServer()
     local_server.listen(LOCAL_SERVER_NAME)
 
     win = MainWindow(background=background)
