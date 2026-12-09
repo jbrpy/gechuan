@@ -3,6 +3,10 @@ chcp 65001 >nul
 rem 一键打包：生成图标 -> PyInstaller 生成 exe -> Inno Setup 生成安装包
 setlocal
 set PY=C:\Users\Administrator\AppData\Local\Programs\Python\Python313\python.exe
+set "ISCC=iscc"
+where iscc >nul 2>nul
+if errorlevel 1 set "ISCC=%LOCALAPPDATA%\Programs\Inno Setup 6\ISCC.exe"
+if not exist "%ISCC%" set "ISCC=%ProgramFiles(x86)%\Inno Setup 6\ISCC.exe"
 
 echo [0/3] 生成应用图标...
 %PY% assets\make_icon.py
@@ -30,7 +34,7 @@ set QTDIR=dist\GeChuan\_internal\PySide6
 del /q /f "%QTDIR%\Qt6Qml.dll" "%QTDIR%\Qt6QmlMeta.dll" "%QTDIR%\Qt6QmlModels.dll" "%QTDIR%\Qt6QmlWorkerScript.dll" "%QTDIR%\Qt6Quick.dll" "%QTDIR%\Qt6Pdf.dll" "%QTDIR%\Qt6VirtualKeyboard.dll" 2>nul
 
 echo [2/3] Inno Setup 编译安装包...
-iscc installer\gechuan.iss
+"%ISCC%" installer\gechuan.iss
 if errorlevel 1 (echo 安装包编译失败 & exit /b 1)
 
 echo 完成，安装包位于 installer_output\

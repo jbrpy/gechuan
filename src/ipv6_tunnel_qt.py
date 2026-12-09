@@ -25,13 +25,14 @@ from PySide6 import QtCore, QtGui, QtWidgets
 if sys.platform == "win32":
     import winreg
 
-APP_VERSION = "1.3.2"
+APP_VERSION = "1.4.0"
 MIN_WINDOWS_BUILD = 17763  # Windows 10 1809，Qt 6.12 官方支持的最低 Win10 版本
 APP_NAME = "隔川 IPv6 转发工具"
 LISTEN_HOST = "::"
 FIREWALL_PREFIX = "IPv6Tunnel_"
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 RUN_VALUE = "GeChuan"
+LOCAL_SERVER_NAME = "GeChuan-ipc-v1"
 
 
 def resource_path(rel):
@@ -66,12 +67,13 @@ def setting_bool(value, default=False):
 
 
 def autostart_command():
-    """生成当前程序的开机启动命令，兼容源码与打包程序。"""
+    """生成当前程序的开机启动命令；--background 表示开机后台隐藏运行。"""
     if getattr(sys, "frozen", False):
-        return subprocess.list2cmdline([sys.executable])
+        return subprocess.list2cmdline([sys.executable, "--background"])
     pythonw = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
     interpreter = pythonw if os.path.exists(pythonw) else sys.executable
-    return subprocess.list2cmdline([interpreter, os.path.abspath(__file__)])
+    return subprocess.list2cmdline(
+        [interpreter, os.path.abspath(__file__), "--background"])
 
 
 def is_autostart_enabled():
@@ -120,6 +122,7 @@ class Rule:
         self.dst_host = dst_host
         self.dst_port = dst_port
         self.running = False
+        self.auto_start = True
         self.sock = None
         self.accept_thread = None
         self.active = 0
@@ -244,6 +247,7 @@ class TunnelManager:
         except Exception:
             return ""
 
+
     # ---- 策略与监视 ----
     def should_block(self, port, peer_ip):
         peer_ip = (peer_ip or "").split("%")[0]
@@ -315,12 +319,52 @@ class TunnelManager:
             for ip, ports in payload.get("blacklist", {}).items()
         }
 
+    def rule_payload(self):
+        with self.lock:
+            return [
+                {
+                    "ext_port": rule.ext_port,
+                    "dst_host": rule.dst_host,
+                    "dst_port": rule.dst_port,
+                    "auto_start": bool(rule.auto_start),
+                }
+                for rule in self.rules.values()
+            ]
+
+    def load_rules(self, payload):
+        if not isinstance(payload, list):
+            return
+        for item in payload:
+            if not isinstance(item, dict):
+                continue
+            try:
+                ext_port = int(item.get("ext_port") or 0)
+                dst_port = int(item.get("dst_port") or 0)
+                host = str(item.get("dst_host") or "127.0.0.1").strip()
+            except (TypeError, ValueError):
+                continue
+            if not (1 <= ext_port <= 65535 and 1 <= dst_port <= 65535):
+                continue
+            with self.lock:
+                if ext_port in self.rules:
+                    continue
+                rule = Rule(ext_port, host, dst_port)
+                rule.auto_start = bool(item.get("auto_start", True))
+                self.rules[ext_port] = rule
+
+    def start_auto_rules(self):
+        for ext_port, rule in list(self.rules.items()):
+            if rule.auto_start and not rule.running:
+                self.start_rule(ext_port)
+
     # ---- 规则增删启停 ----
-    def add_rule(self, ext_port, dst_host, dst_port):
+    def add_rule(self, ext_port, dst_host, dst_port, auto_start=True):
         with self.lock:
             if ext_port in self.rules:
                 return False, f"对外端口 {ext_port} 已存在"
-            self.rules[ext_port] = Rule(ext_port, dst_host, dst_port)
+            rule = Rule(ext_port, dst_host, dst_port)
+            rule.auto_start = bool(auto_start)
+            self.rules[ext_port] = rule
         return True, ""
 
     def start_rule(self, ext_port):
@@ -474,28 +518,108 @@ class TunnelManager:
                    f"name={name}"])
 
 
+def scan_local_listeners():
+    """扫描本机正在监听的 TCP 端口，并尽量返回进程名、路径和命令行。"""
+    ps = (
+        "$conns = Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue; "
+        "$conns | ForEach-Object { "
+        "  $proc = Get-CimInstance Win32_Process -Filter \"ProcessId=$($_.OwningProcess)\" -ErrorAction SilentlyContinue; "
+        "  [PSCustomObject]@{ "
+        "    localAddress=$_.LocalAddress; localPort=$_.LocalPort; pid=$_.OwningProcess; "
+        "    processName=if($proc){$proc.Name}else{''}; path=if($proc){$proc.ExecutablePath}else{''}; "
+        "    commandLine=if($proc){$proc.CommandLine}else{''} "
+        "  } "
+        "} | ConvertTo-Json -Depth 3 -Compress"
+    )
+    rc, out, _ = TunnelManager._run(
+        ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps])
+    if rc != 0 or not out.strip():
+        return []
+    try:
+        data = json.loads(out)
+    except Exception:
+        return []
+    if isinstance(data, dict):
+        data = [data]
+    result = []
+    for item in data:
+        if not isinstance(item, dict):
+            continue
+        pid = int(item.get("pid") or 0)
+        name = str(item.get("processName") or "").strip()
+        if pid == os.getpid() or name.lower() in ("gechuan.exe", "gechuan"):
+            continue
+        result.append({
+            "address": str(item.get("localAddress") or "").strip(),
+            "port": int(item.get("localPort") or 0),
+            "pid": int(item.get("pid") or 0),
+            "process": name,
+            "path": str(item.get("path") or "").strip(),
+            "command": str(item.get("commandLine") or "").strip(),
+        })
+    result.sort(key=lambda x: (x["port"], x["address"]))
+    return result
+
+
 # ---------------- 添加规则对话框 ----------------
 class AddDialog(QtWidgets.QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowTitle("添加转发规则")
         self.setModal(True)
-        self.resize(360, 220)
+        self.resize(780, 560)
+        self.records = []
 
-        form = QtWidgets.QFormLayout(self)
+        root = QtWidgets.QVBoxLayout(self)
+        root.setContentsMargins(20, 20, 20, 16)
+        root.setSpacing(12)
+
+        toolbar = QtWidgets.QHBoxLayout()
+        self.search_edit = QtWidgets.QLineEdit()
+        self.search_edit.setPlaceholderText("按端口、程序名、路径或命令行筛选")
+        self.search_edit.textChanged.connect(self.apply_filter)
+        self.refresh_btn = QtWidgets.QPushButton("扫描本机端口")
+        self.refresh_btn.setObjectName("primary")
+        self.fill_btn = QtWidgets.QPushButton("填入选中端口")
+        self.fill_btn.setObjectName("ghost")
+        toolbar.addWidget(self.search_edit, 1)
+        toolbar.addWidget(self.refresh_btn)
+        toolbar.addWidget(self.fill_btn)
+        root.addLayout(toolbar)
+
+        self.port_table = QtWidgets.QTableWidget(0, 6)
+        self.port_table.setHorizontalHeaderLabels(
+            ["监听地址", "端口", "PID", "程序名", "程序路径", "命令行"])
+        self.port_table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectRows)
+        self.port_table.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
+        self.port_table.verticalHeader().setVisible(False)
+        self.port_table.setAlternatingRowColors(True)
+        self.port_table.currentCellChanged.connect(self._select_row)
+        self.port_table.itemDoubleClicked.connect(lambda _: self.fill_selected())
+        header = self.port_table.horizontalHeader()
+        header.setSectionResizeMode(0, QtWidgets.QHeaderView.ResizeToContents)
+        header.setSectionResizeMode(1, QtWidgets.QHeaderView.ResizeToContents)
+        header.setSectionResizeMode(2, QtWidgets.QHeaderView.ResizeToContents)
+        header.setSectionResizeMode(3, QtWidgets.QHeaderView.ResizeToContents)
+        header.setSectionResizeMode(4, QtWidgets.QHeaderView.Stretch)
+        header.setSectionResizeMode(5, QtWidgets.QHeaderView.Stretch)
+        root.addWidget(self.port_table, 5)
+
+        form = QtWidgets.QFormLayout()
         form.setLabelAlignment(QtCore.Qt.AlignRight)
-        form.setSpacing(12)
-        form.setContentsMargins(24, 24, 24, 16)
-
+        form.setSpacing(10)
         self.dst_host_edit = QtWidgets.QLineEdit("127.0.0.1")
         self.dst_port_edit = QtWidgets.QLineEdit()
-        self.dst_port_edit.setPlaceholderText("例如 8765")
+        self.dst_port_edit.setPlaceholderText("例如 8765，也可从上方扫描结果选择")
         self.ext_port_edit = QtWidgets.QLineEdit()
         self.ext_port_edit.setPlaceholderText("留空则与本机端口相同")
-
+        self.auto_start_check = QtWidgets.QCheckBox("随软件自动启动这条规则")
+        self.auto_start_check.setChecked(True)
         form.addRow("本机地址:", self.dst_host_edit)
         form.addRow("本机端口:", self.dst_port_edit)
         form.addRow("对外 IPv6 端口:", self.ext_port_edit)
+        form.addRow("", self.auto_start_check)
+        root.addLayout(form)
 
         btns = QtWidgets.QDialogButtonBox(
             QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel)
@@ -504,7 +628,9 @@ class AddDialog(QtWidgets.QDialog):
         btns.button(QtWidgets.QDialogButtonBox.Cancel).setText("取消")
         btns.accepted.connect(self.validate_and_accept)
         btns.rejected.connect(self.reject)
-        form.addRow(btns)
+        root.addWidget(btns)
+
+        self.refresh_scan()
 
     @staticmethod
     def _parse_port(s):
@@ -513,6 +639,48 @@ class AddDialog(QtWidgets.QDialog):
             return p if 1 <= p <= 65535 else None
         except (TypeError, ValueError):
             return None
+
+    def refresh_scan(self):
+        QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.WaitCursor)
+        try:
+            self.records = scan_local_listeners()
+        finally:
+            QtWidgets.QApplication.restoreOverrideCursor()
+        self.apply_filter()
+
+    def apply_filter(self):
+        keyword = self.search_edit.text().strip().lower()
+        filtered = []
+        for item in self.records:
+            text = " ".join(str(v) for v in item.values()).lower()
+            if not keyword or keyword in text:
+                filtered.append(item)
+        self.port_table.setRowCount(len(filtered))
+        for row, item in enumerate(filtered):
+            values = [
+                item["address"], str(item["port"]), str(item["pid"]),
+                item["process"], item["path"], item["command"],
+            ]
+            for col, value in enumerate(values):
+                cell = QtWidgets.QTableWidgetItem(value)
+                cell.setToolTip(value)
+                self.port_table.setItem(row, col, cell)
+        self.filtered = filtered
+        self.port_table.setCurrentCell(0, 0) if filtered else self.port_table.setCurrentCell(-1, -1)
+
+    def _select_row(self, row, *_):
+        if row >= 0:
+            self.fill_selected()
+
+    def fill_selected(self):
+        row = self.port_table.currentRow()
+        if row < 0 or row >= len(self.filtered):
+            return
+        item = self.filtered[row]
+        self.dst_host_edit.setText("127.0.0.1")
+        self.dst_port_edit.setText(str(item["port"]))
+        if not self.ext_port_edit.text().strip():
+            self.ext_port_edit.setText(str(item["port"]))
 
     def validate_and_accept(self):
         dp = self._parse_port(self.dst_port_edit.text())
@@ -525,7 +693,7 @@ class AddDialog(QtWidgets.QDialog):
         if not ep:
             QtWidgets.QMessageBox.warning(self, "提示", "对外端口需为 1-65535 的数字")
             return
-        self._result = (host, dp, ep)
+        self._result = (host, dp, ep, self.auto_start_check.isChecked())
         self.accept()
 
     def values(self):
@@ -859,19 +1027,23 @@ class MonitorPanel(QtWidgets.QWidget):
 
 # ---------------- 主窗口 ----------------
 class MainWindow(QtWidgets.QMainWindow):
-    def __init__(self):
+    def __init__(self, background=False):
         super().__init__()
+        self.background = bool(background)
+        self._quitting = False
         self.bridge = Bridge()
         self.bridge.log.connect(self.append_log)
         self.manager = TunnelManager(self.bridge.log.emit, self.bridge.packet.emit)
         self.settings = QtCore.QSettings("GeChuan", "GeChuan")
         self.manager.load_policy(self._load_policy())
+        self.manager.load_rules(self._load_rules())
         self.monitor_detached = None
         self.windows_supported = self._is_windows_supported()
 
         self.setWindowTitle(APP_NAME)
         self.setWindowIcon(app_icon())
         self.resize(960, 680)
+        self._setup_tray()
 
         self.stack = QtWidgets.QStackedWidget()
         self.setCentralWidget(self.stack)
@@ -892,6 +1064,11 @@ class MainWindow(QtWidgets.QMainWindow):
         self.always_on_top = always_on_top
         self.top_check.setChecked(always_on_top)
         self.autostart_check.setChecked(is_autostart_enabled())
+        if is_autostart_enabled():
+            try:
+                set_autostart(True)
+            except OSError:
+                pass
 
         self.timer = QtCore.QTimer(self)
         self.timer.timeout.connect(self._refresh_table)
@@ -904,6 +1081,36 @@ class MainWindow(QtWidgets.QMainWindow):
             self.stack.setCurrentWidget(self.error_page)
         else:
             self.stack.setCurrentWidget(self.main_page if self.manager.ipv6 else self.error_page)
+            if self.manager.ipv6:
+                self.manager.start_auto_rules()
+
+    def _setup_tray(self):
+        self.tray = QtWidgets.QSystemTrayIcon(self)
+        self.tray.setIcon(app_icon())
+        self.tray.setToolTip(f"{APP_NAME}：转发规则在后台运行")
+        menu = QtWidgets.QMenu()
+        show_action = menu.addAction("显示主窗口")
+        quit_action = menu.addAction("退出隔川")
+        show_action.triggered.connect(self.show_window)
+        quit_action.triggered.connect(self.quit_app)
+        self.tray.setContextMenu(menu)
+        self.tray.activated.connect(self._tray_activated)
+        self.tray.show()
+
+    def _tray_activated(self, reason):
+        if reason in (QtWidgets.QSystemTrayIcon.DoubleClick,
+                      QtWidgets.QSystemTrayIcon.Trigger):
+            self.show_window()
+
+    def show_window(self):
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+        self.setFocus()
+
+    def quit_app(self):
+        self._quitting = True
+        self.close()
 
     # ---- 页面构建 ----
     def _page_header(self, title, back=False):
@@ -1066,7 +1273,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.autostart_check = QtWidgets.QCheckBox("开机自动启动隔川")
         self.autostart_check.toggled.connect(self.on_autostart_changed)
         startup_layout.addWidget(self.autostart_check)
-        startup_hint = QtWidgets.QLabel("登录 Windows 后自动运行本工具，启动项仅对当前用户生效。")
+        startup_hint = QtWidgets.QLabel("登录 Windows 后后台隐藏运行，并自动恢复已保存规则；启动项仅对当前用户生效。")
         startup_hint.setObjectName("hint")
         startup_hint.setWordWrap(True)
         startup_layout.addWidget(startup_hint)
@@ -1232,6 +1439,20 @@ class MainWindow(QtWidgets.QMainWindow):
         self.settings.setValue("policy", json.dumps(
             self.manager.policy_payload(), ensure_ascii=False))
 
+    def _load_rules(self):
+        raw = self.settings.value("rules", "")
+        if not raw:
+            return []
+        try:
+            data = json.loads(raw)
+            return data if isinstance(data, list) else []
+        except Exception:
+            return []
+
+    def _save_rules(self):
+        self.settings.setValue("rules", json.dumps(
+            self.manager.rule_payload(), ensure_ascii=False))
+
     def toggle_monitor(self):
         visible = self.monitor_btn.isChecked()
         self.monitor_panel.setVisible(visible)
@@ -1293,8 +1514,8 @@ class MainWindow(QtWidgets.QMainWindow):
         dlg = AddDialog(self)
         if dlg.exec() != QtWidgets.QDialog.Accepted:
             return
-        host, dp, ep = dlg.values()
-        ok, msg = self.manager.add_rule(ep, host, dp)
+        host, dp, ep, auto_start = dlg.values()
+        ok, msg = self.manager.add_rule(ep, host, dp, auto_start)
         if not ok:
             QtWidgets.QMessageBox.critical(self, "添加失败", msg)
             return
@@ -1302,6 +1523,7 @@ class MainWindow(QtWidgets.QMainWindow):
         if not ok:
             self.manager.remove_rule(ep)
             QtWidgets.QMessageBox.critical(self, "启动失败", msg)
+        self._save_rules()
         self._refresh_table()
 
     def on_toggle(self, start):
@@ -1315,6 +1537,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 QtWidgets.QMessageBox.critical(self, "启动失败", msg)
         else:
             self.manager.stop_rule(ep)
+        self._save_rules()
         self._refresh_table()
 
     def on_remove(self):
@@ -1326,16 +1549,19 @@ class MainWindow(QtWidgets.QMainWindow):
             self, "确认", f"删除对外端口 {ep} 的转发规则？")
         if ret == QtWidgets.QMessageBox.Yes:
             self.manager.remove_rule(ep)
+            self._save_rules()
             self._refresh_table()
 
     def on_start_all(self):
         for ep in list(self.manager.rules):
             self.manager.start_rule(ep)
+        self._save_rules()
         self._refresh_table()
 
     def on_stop_all(self):
         for ep in list(self.manager.rules):
             self.manager.stop_rule(ep)
+        self._save_rules()
         self._refresh_table()
 
     def copy_ipv6(self):
@@ -1380,7 +1606,12 @@ class MainWindow(QtWidgets.QMainWindow):
         self.table.setSortingEnabled(True)
 
     def closeEvent(self, event):
+        self._save_rules()
         self._save_policy()
+        if not self._quitting and self.tray.isVisible() and QtWidgets.QSystemTrayIcon.isSystemTrayAvailable():
+            event.ignore()
+            self.hide()
+            return
         self.manager.stop_all()
         event.accept()
 
@@ -1530,15 +1761,43 @@ def _apply_style(app):
 
 
 def main():
+    background = "--background" in sys.argv
     app = QtWidgets.QApplication(sys.argv)
     app.setApplicationName(APP_NAME)
     app.setApplicationVersion(APP_VERSION)
     app.setOrganizationName("GeChuan")
     app.setWindowIcon(app_icon())
     _apply_style(app)
-    win = MainWindow()
-    win.show()
+
+    # 单实例：已有隔川在运行时，只向后台实例发送“显示主窗口”信号。
+    socket = QtCore.QLocalSocket()
+    socket.connectToServer(LOCAL_SERVER_NAME)
+    if socket.waitForConnected(200):
+        socket.write(b"show")
+        socket.flush()
+        socket.waitForBytesWritten(500)
+        socket.disconnectFromServer()
+        return
+
+    QtCore.QLocalServer.removeServer(LOCAL_SERVER_NAME)
+    local_server = QtCore.QLocalServer()
+    local_server.listen(LOCAL_SERVER_NAME)
+
+    win = MainWindow(background=background)
+
+    def activate_existing():
+        conn = local_server.nextPendingConnection()
+        if conn is not None:
+            conn.waitForReadyRead(100)
+            conn.disconnectFromServer()
+        win.show_window()
+
+    local_server.newConnection.connect(activate_existing)
     win.apply_always_on_top(win.always_on_top)
+    if background:
+        win.hide()
+    else:
+        win.show()
     sys.exit(app.exec())
 
 
