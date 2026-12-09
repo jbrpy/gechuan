@@ -25,7 +25,8 @@ from PySide6 import QtCore, QtGui, QtWidgets
 if sys.platform == "win32":
     import winreg
 
-APP_VERSION = "1.2.1"
+APP_VERSION = "1.3.0"
+MIN_WINDOWS_BUILD = 17763  # Windows 10 1809，Qt 6.12 官方支持的最低 Win10 版本
 APP_NAME = "隔川 IPv6 转发工具"
 LISTEN_HOST = "::"
 FIREWALL_PREFIX = "IPv6Tunnel_"
@@ -856,6 +857,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.settings = QtCore.QSettings("GeChuan", "GeChuan")
         self.manager.load_policy(self._load_policy())
         self.monitor_detached = None
+        self.windows_supported = self._is_windows_supported()
 
         self.setWindowTitle(APP_NAME)
         self.setWindowIcon(app_icon())
@@ -884,7 +886,14 @@ class MainWindow(QtWidgets.QMainWindow):
         self.timer = QtCore.QTimer(self)
         self.timer.timeout.connect(self._refresh_table)
         self.timer.start(1500)
-        self.stack.setCurrentWidget(self.main_page if self.manager.ipv6 else self.error_page)
+        if not self.windows_supported:
+            self.error_title_label.setText("当前系统版本不受支持")
+            self.error_detail.setText(
+                "隔川 Win10 兼容版需要 Windows 10 1809（内部版本 17763）及以上 64 位系统。\n"
+                "请升级 Windows 后再启动本工具。")
+            self.stack.setCurrentWidget(self.error_page)
+        else:
+            self.stack.setCurrentWidget(self.main_page if self.manager.ipv6 else self.error_page)
 
     # ---- 页面构建 ----
     def _page_header(self, title, back=False):
@@ -1090,6 +1099,7 @@ class MainWindow(QtWidgets.QMainWindow):
         form.addRow("名称：", QtWidgets.QLabel(APP_NAME))
         form.addRow("版本：", QtWidgets.QLabel(APP_VERSION))
         form.addRow("技术：", QtWidgets.QLabel("Python · PySide6 · IPv6 TCP 转发"))
+        form.addRow("兼容：", QtWidgets.QLabel("Windows 10 1809（17763）及以上 64 位"))
         repo = QtWidgets.QLabel('<a href="https://github.com/jbrpy/gechuan">github.com/jbrpy/gechuan</a>')
         repo.setOpenExternalLinks(True)
         form.addRow("项目：", repo)
@@ -1111,10 +1121,10 @@ class MainWindow(QtWidgets.QMainWindow):
         icon.setObjectName("errorIcon")
         icon.setAlignment(QtCore.Qt.AlignCenter)
         center.addWidget(icon)
-        title = QtWidgets.QLabel("当前无法使用公网 IPv6")
-        title.setObjectName("errorTitle")
-        title.setAlignment(QtCore.Qt.AlignCenter)
-        center.addWidget(title)
+        self.error_title_label = QtWidgets.QLabel("当前无法使用公网 IPv6")
+        self.error_title_label.setObjectName("errorTitle")
+        self.error_title_label.setAlignment(QtCore.Qt.AlignCenter)
+        center.addWidget(self.error_title_label)
         self.error_detail = QtWidgets.QLabel(
             "没有检测到可用的公网 IPv6 地址，因此无法启动端口转发。\n"
             "请检查网卡是否启用 IPv6、宽带是否下发公网 IPv6，然后重新检测。")
@@ -1137,6 +1147,13 @@ class MainWindow(QtWidgets.QMainWindow):
         outer.addLayout(center)
         outer.addStretch(1)
 
+    @staticmethod
+    def _is_windows_supported():
+        if sys.platform != "win32":
+            return True
+        version = sys.getwindowsversion()
+        return version.major >= 10 and version.build >= MIN_WINDOWS_BUILD
+
     # ---- 页面导航 ----
     def show_settings(self):
         self._update_network_settings()
@@ -1146,6 +1163,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.stack.setCurrentWidget(self.main_page if self.manager.ipv6 else self.error_page)
 
     def retry_ipv6(self):
+        if not self.windows_supported:
+            return
         self.manager.ipv6 = self.manager.detect_ipv6()
         self.ipv6_edit.setText(self.manager.ipv6 or "未检测到公网 IPv6")
         self._update_network_settings()

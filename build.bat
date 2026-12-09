@@ -11,9 +11,21 @@ if errorlevel 1 (echo 图标生成失败 & exit /b 1)
 echo [1/3] PyInstaller 打包...
 %PY% -m PyInstaller --noconfirm --clean --windowed --onedir --name GeChuan ^
   --icon assets\app.ico ^
+  --manifest assets\app.manifest ^
+  --exclude-module PySide6.QtQml ^
+  --exclude-module PySide6.QtQuick ^
+  --exclude-module PySide6.QtQuickWidgets ^
+  --exclude-module PySide6.QtVirtualKeyboard ^
+  --exclude-module PySide6.QtPdf ^
+  --exclude-module PySide6.QtWebEngineCore ^
+  --exclude-module PySide6.QtWebEngineWidgets ^
   --add-data "assets\app.ico;." ^
   --distpath dist --workpath build src\ipv6_tunnel_qt.py
 if errorlevel 1 (echo PyInstaller 打包失败 & exit /b 1)
+
+rem 清理 PyInstaller 仍可能带入、但源码未使用的 Qt 动态库
+set QTDIR=dist\GeChuan\_internal\PySide6
+del /q /f "%QTDIR%\Qt6Qml.dll" "%QTDIR%\Qt6QmlMeta.dll" "%QTDIR%\Qt6QmlModels.dll" "%QTDIR%\Qt6QmlWorkerScript.dll" "%QTDIR%\Qt6Quick.dll" "%QTDIR%\Qt6Pdf.dll" "%QTDIR%\Qt6VirtualKeyboard.dll" 2>nul
 
 echo [2/3] Inno Setup 编译安装包...
 iscc installer\gechuan.iss
