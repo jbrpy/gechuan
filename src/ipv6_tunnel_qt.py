@@ -13,6 +13,7 @@
 """
 import ctypes
 import datetime
+import ipaddress
 import json
 import os
 import socket
@@ -25,7 +26,7 @@ from PySide6 import QtCore, QtGui, QtWidgets, QtNetwork
 if sys.platform == "win32":
     import winreg
 
-APP_VERSION = "1.4.2"
+APP_VERSION = "1.5.0"
 MIN_WINDOWS_BUILD = 17763  # Windows 10 1809，Qt 6.12 官方支持的最低 Win10 版本
 APP_NAME = "隔川 IPv6 转发工具"
 LISTEN_HOST = "::"
@@ -56,6 +57,15 @@ def resource_path(rel):
 def app_icon():
     """加载应用图标，资源缺失时返回空图标（不影响运行）。"""
     return QtGui.QIcon(resource_path("app.ico"))
+
+
+def default_rule_name(rules):
+    """生成未命名规则的默认名称：IPV6 Port-序号。"""
+    used = {rule.name.lower() for rule in rules.values() if getattr(rule, "name", "")}
+    index = 1
+    while f"IPV6 Port-{index}".lower() in used:
+        index += 1
+    return f"IPV6 Port-{index}"
 
 
 def setting_bool(value, default=False):
@@ -117,8 +127,9 @@ def set_window_topmost(hwnd, enabled):
 
 # ---------------- 后端 ----------------
 class Rule:
-    def __init__(self, ext_port, dst_host, dst_port):
+    def __init__(self, ext_port, dst_host, dst_port, name=""):
         self.ext_port = ext_port
+        self.name = (name or "").strip()
         self.dst_host = dst_host
         self.dst_port = dst_port
         self.running = False
@@ -181,15 +192,19 @@ class Bridge(QtCore.QObject):
     """跨线程日志与流量信号：子线程通过它把事件发到 GUI 线程。"""
     log = QtCore.Signal(str)
     packet = QtCore.Signal(object)
+    ipv6 = QtCore.Signal(str)
 
 
 class TunnelManager:
-    def __init__(self, log_cb, packet_cb=None):
+    def __init__(self, log_cb, packet_cb=None, ipv6_cb=None):
         self.rules = {}
         self.lock = threading.Lock()
         self.log_cb = log_cb
         self.packet_cb = packet_cb
-        self.ipv6 = self.detect_ipv6()
+        self.ipv6_cb = ipv6_cb
+        self.ipv6 = ""
+        self._ipv6_watch_stop = threading.Event()
+        self._ipv6_missing_streak = 0
 
         # 监视器与拦截策略
         self.monitor_enabled = True
@@ -199,6 +214,11 @@ class TunnelManager:
         self.blacklist = {}  # IP -> {0 表示全部端口, 否则为具体端口}
         self.packets = []
         self.packet_lock = threading.Lock()
+
+        self.ipv6 = self.detect_ipv6()
+        self._ipv6_watcher = threading.Thread(
+            target=self._ipv6_watch_loop, daemon=True)
+        self._ipv6_watcher.start()
 
     def log(self, msg):
         try:
@@ -212,6 +232,8 @@ class TunnelManager:
         startupinfo = None
         creationflags = 0
         if sys.platform == "win32":
+            if cmd and cmd[0] == "powershell":
+                cmd = [r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"] + cmd[1:]
             startupinfo = subprocess.STARTUPINFO()
             startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
             startupinfo.wShowWindow = 0  # SW_HIDE
@@ -223,29 +245,96 @@ class TunnelManager:
         return p.returncode, out, err
 
     @staticmethod
-    def detect_ipv6():
-        """返回稳定的公网 IPv6；没有可用公网地址时返回空字符串。"""
+    def _global_ipv6(address):
+        address = (address or "").strip().split("%")[0]
         try:
-            ps = (
-                '$a = Get-NetIPAddress -AddressFamily IPv6 -ErrorAction SilentlyContinue | '
-                'Where-Object {$_.IPAddress -notlike "fe80*" -and '
-                '$_.IPAddress -notlike "fc*" -and $_.IPAddress -notlike "fd*" -and '
-                '$_.IPAddress -ne "::1" -and $_.AddressState -eq "Preferred"}; '
-                '$l = $a | Where-Object {$_.SuffixOrigin -eq "Link" -and '
-                '$_.PrefixOrigin -ne "WellKnown"}; '
-                'if ($l) { ($l | Sort-Object InterfaceIndex | Select-Object -First 1).IPAddress } '
-                'else { ($a | Sort-Object InterfaceIndex | Select-Object -First 1).IPAddress }'
-            )
-            rc, out, _ = TunnelManager._run(
-                ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps])
-            address = out.strip().splitlines()[0].strip() if out.strip() else ""
-            if rc != 0 or not address:
-                return ""
-            ip = socket.inet_pton(socket.AF_INET6, address)
-            # 仅接受全局单播地址，排除链路本地、ULA、回环等。
-            return address if ip[0] & 0xE0 == 0x20 else ""
+            ip = ipaddress.IPv6Address(address)
+        except ValueError:
+            return False
+        return bool(
+            ip.is_global and not ip.is_link_local and not ip.is_loopback
+            and not ip.is_private and not ip.is_reserved)
+
+    @staticmethod
+    def detect_ipv6():
+        """返回稳定的公网 IPv6；多候选校验，尽量降低临时接口异常导致的误判。"""
+        candidates = []
+        ps = (
+            '$a = Get-NetIPAddress -AddressFamily IPv6 -ErrorAction SilentlyContinue | '
+            'Where-Object {$_.IPAddress -notlike "fe80*" -and $_.IPAddress -notlike "fc*" -and '
+            '$_.IPAddress -notlike "fd*" -and $_.IPAddress -ne "::1" -and '
+            '($_.AddressState -eq "Preferred" -or $_.AddressState -eq "Valid")}; '
+            '$a | Select-Object IPAddress, PrefixOrigin, SuffixOrigin, AddressState, '
+            'InterfaceIndex, InterfaceAlias | ConvertTo-Json -Depth 3 -Compress'
+        )
+        rc, out, _ = TunnelManager._run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps])
+        if rc == 0 and out.strip():
+            try:
+                data = json.loads(out)
+                if isinstance(data, dict):
+                    data = [data]
+                for item in data:
+                    if not isinstance(item, dict):
+                        continue
+                    address = str(item.get("IPAddress") or "").strip()
+                    if TunnelManager._global_ipv6(address):
+                        candidates.append(item)
+            except Exception:
+                candidates = []
+
+        def rank(item):
+            prefix_link = 0 if item.get("PrefixOrigin") == "Router" and item.get("SuffixOrigin") == "Link" else 1
+            preferred = 0 if item.get("AddressState") == "Preferred" else 1
+            return (prefix_link, preferred, int(item.get("InterfaceIndex") or 0))
+
+        candidates.sort(key=rank)
+        if candidates:
+            return str(candidates[0].get("IPAddress") or "").strip()
+
+        # PowerShell 偶发输出异常时，用系统地址解析做兜底。
+        try:
+            for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET6):
+                address = info[4][0].split("%")[0]
+                if TunnelManager._global_ipv6(address):
+                    return address
         except Exception:
-            return ""
+            pass
+        return ""
+
+    def refresh_ipv6(self):
+        """后台周期刷新；连续两次未检测到地址后才标记不可用，避免单次误判。"""
+        address = self.detect_ipv6()
+        changed = False
+        if address:
+            self._ipv6_missing_streak = 0
+            if address != self.ipv6:
+                self.ipv6 = address
+                changed = True
+        else:
+            self._ipv6_missing_streak += 1
+            if self._ipv6_missing_streak >= 2:
+                if self.ipv6:
+                    self.ipv6 = ""
+                    changed = True
+        if changed:
+            self._notify_ipv6()
+        return self.ipv6
+
+    def _notify_ipv6(self):
+        if self.ipv6_cb:
+            try:
+                self.ipv6_cb(self.ipv6)
+            except Exception:
+                pass
+
+    def _ipv6_watch_loop(self):
+        while not self._ipv6_watch_stop.wait(4):
+            self.refresh_ipv6()
+
+    def shutdown(self):
+        self._ipv6_watch_stop.set()
+        self.stop_all()
 
 
     # ---- 策略与监视 ----
@@ -323,6 +412,7 @@ class TunnelManager:
         with self.lock:
             return [
                 {
+                    "name": rule.name,
                     "ext_port": rule.ext_port,
                     "dst_host": rule.dst_host,
                     "dst_port": rule.dst_port,
@@ -341,6 +431,7 @@ class TunnelManager:
                 ext_port = int(item.get("ext_port") or 0)
                 dst_port = int(item.get("dst_port") or 0)
                 host = str(item.get("dst_host") or "127.0.0.1").strip()
+                name = str(item.get("name") or "").strip() or f"IPV6 Port-{ext_port}"
             except (TypeError, ValueError):
                 continue
             if not (1 <= ext_port <= 65535 and 1 <= dst_port <= 65535):
@@ -348,7 +439,7 @@ class TunnelManager:
             with self.lock:
                 if ext_port in self.rules:
                     continue
-                rule = Rule(ext_port, host, dst_port)
+                rule = Rule(ext_port, host, dst_port, name)
                 rule.auto_start = bool(item.get("auto_start", True))
                 self.rules[ext_port] = rule
 
@@ -357,14 +448,79 @@ class TunnelManager:
             if rule.auto_start and not rule.running:
                 self.start_rule(ext_port)
 
-    # ---- 规则增删启停 ----
-    def add_rule(self, ext_port, dst_host, dst_port, auto_start=True):
+    def _validate_rule(self, name, host, dst_port, ext_port, exclude_ep=None):
+        name = (name or "").strip()
+        if not name:
+            return False, "规则名称不能为空"
+        host = (host or "").strip() or "127.0.0.1"
+        if not (1 <= ext_port <= 65535 and 1 <= dst_port <= 65535):
+            return False, "端口需为 1-65535 的数字"
         with self.lock:
-            if ext_port in self.rules:
-                return False, f"对外端口 {ext_port} 已存在"
-            rule = Rule(ext_port, dst_host, dst_port)
+            for ep, rule in self.rules.items():
+                if ep == exclude_ep:
+                    continue
+                if rule.ext_port == ext_port:
+                    return False, f"对外端口 {ext_port} 已被其他规则占用"
+                if rule.name.lower() == name.lower():
+                    return False, f"规则名称「{name}」已存在"
+        return True, (name, host, dst_port, ext_port)
+
+    # ---- 规则增删启停 ----
+    def add_rule(self, ext_port, dst_host, dst_port, auto_start=True, name=""):
+        rule_name = (name or "").strip() or default_rule_name(self.rules)
+        ok, result = self._validate_rule(rule_name, dst_host, dst_port, ext_port)
+        if not ok:
+            return False, result
+        rule_name, host, dst_port, ext_port = result
+        with self.lock:
+            rule = Rule(ext_port, host, dst_port, rule_name)
             rule.auto_start = bool(auto_start)
             self.rules[ext_port] = rule
+        return True, ""
+
+    def update_rule(self, old_ep, name, dst_host, dst_port, ext_port, auto_start):
+        rule = self.rules.get(old_ep)
+        if not rule:
+            return False, "规则不存在"
+
+        fallback_name = rule.name
+        ok, result = self._validate_rule(
+            name or fallback_name, dst_host, dst_port, ext_port, exclude_ep=old_ep)
+        if not ok:
+            return False, result
+        rule_name, host, dst_port, ext_port = result
+
+        old_name = rule.name
+        old_host = rule.dst_host
+        old_dst_port = rule.dst_port
+        old_ext_port = rule.ext_port
+        old_running = rule.running
+        old_auto_start = rule.auto_start
+        self.stop_rule(old_ep)
+        self.remove_firewall(old_ep)
+
+        with self.lock:
+            rule.name = rule_name
+            rule.dst_host = host
+            rule.dst_port = dst_port
+            rule.ext_port = ext_port
+            rule.auto_start = bool(auto_start)
+            self.rules.pop(old_ep, None)
+            self.rules[ext_port] = rule
+
+        if old_running or auto_start:
+            start_ok, msg = self.start_rule(ext_port)
+            if not start_ok:
+                with self.lock:
+                    self.rules.pop(ext_port, None)
+                    self.rules[old_ext_port] = rule
+                    rule.ext_port = old_ext_port
+                    rule.dst_host = old_host
+                    rule.dst_port = old_dst_port
+                    rule.name = old_name
+                    rule.auto_start = old_auto_start
+                self.start_rule(old_ext_port)
+                return False, msg
         return True, ""
 
     def start_rule(self, ext_port):
@@ -397,7 +553,8 @@ class TunnelManager:
             return
         rule.running = False
         try:
-            rule.sock.close()
+            if rule.sock is not None:
+                rule.sock.close()
         except OSError:
             pass
 
@@ -608,6 +765,8 @@ class AddDialog(QtWidgets.QDialog):
         form = QtWidgets.QFormLayout()
         form.setLabelAlignment(QtCore.Qt.AlignRight)
         form.setSpacing(10)
+        self.name_edit = QtWidgets.QLineEdit()
+        self.name_edit.setPlaceholderText("留空则使用 IPV6 Port-序号")
         self.dst_host_edit = QtWidgets.QLineEdit("127.0.0.1")
         self.dst_port_edit = QtWidgets.QLineEdit()
         self.dst_port_edit.setPlaceholderText("例如 8765，也可从上方扫描结果选择")
@@ -615,6 +774,7 @@ class AddDialog(QtWidgets.QDialog):
         self.ext_port_edit.setPlaceholderText("留空则与本机端口相同")
         self.auto_start_check = QtWidgets.QCheckBox("随软件自动启动这条规则")
         self.auto_start_check.setChecked(True)
+        form.addRow("规则名称:", self.name_edit)
         form.addRow("本机地址:", self.dst_host_edit)
         form.addRow("本机端口:", self.dst_port_edit)
         form.addRow("对外 IPv6 端口:", self.ext_port_edit)
@@ -693,7 +853,82 @@ class AddDialog(QtWidgets.QDialog):
         if not ep:
             QtWidgets.QMessageBox.warning(self, "提示", "对外端口需为 1-65535 的数字")
             return
-        self._result = (host, dp, ep, self.auto_start_check.isChecked())
+        self._result = (self.name_edit.text().strip(), host, dp, ep, self.auto_start_check.isChecked())
+        self.accept()
+
+    def values(self):
+        return getattr(self, "_result", None)
+
+
+class PropertyDialog(QtWidgets.QDialog):
+    """规则属性弹窗：可修改名称、目标地址/端口、对外 IPv6 端口和自动启动。"""
+
+    def __init__(self, parent, manager, rule):
+        super().__init__(parent)
+        self.manager = manager
+        self.rule = rule
+        self.setWindowTitle("规则属性")
+        self.setModal(True)
+        self.resize(460, 360)
+
+        root = QtWidgets.QVBoxLayout(self)
+        root.setContentsMargins(20, 20, 20, 16)
+        root.setSpacing(12)
+
+        form = QtWidgets.QFormLayout()
+        form.setLabelAlignment(QtCore.Qt.AlignRight)
+        form.setSpacing(10)
+
+        self.name_edit = QtWidgets.QLineEdit(rule.name)
+        self.name_edit.setPlaceholderText("留空则保留当前名称")
+        self.dst_host_edit = QtWidgets.QLineEdit(rule.dst_host)
+        self.dst_port_edit = QtWidgets.QLineEdit(str(rule.dst_port))
+        self.ext_port_edit = QtWidgets.QLineEdit(str(rule.ext_port))
+        self.auto_start_check = QtWidgets.QCheckBox("随软件自动启动这条规则")
+        self.auto_start_check.setChecked(bool(rule.auto_start))
+
+        form.addRow("规则名称:", self.name_edit)
+        form.addRow("本机地址:", self.dst_host_edit)
+        form.addRow("本机端口:", self.dst_port_edit)
+        form.addRow("对外 IPv6 端口:", self.ext_port_edit)
+        form.addRow("", self.auto_start_check)
+        root.addLayout(form)
+
+        self.status_label = QtWidgets.QLabel(
+            "当前状态：运行中" if rule.running else "当前状态：已停止")
+        self.status_label.setStyleSheet("color: #475569;")
+        root.addWidget(self.status_label)
+
+        btns = QtWidgets.QDialogButtonBox(
+            QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel)
+        btns.button(QtWidgets.QDialogButtonBox.Ok).setText("保存")
+        btns.button(QtWidgets.QDialogButtonBox.Ok).setObjectName("primary")
+        btns.button(QtWidgets.QDialogButtonBox.Cancel).setText("取消")
+        btns.accepted.connect(self.validate_and_accept)
+        btns.rejected.connect(self.reject)
+        root.addWidget(btns)
+
+    @staticmethod
+    def _parse_port(s):
+        try:
+            p = int(str(s).strip())
+            return p if 1 <= p <= 65535 else None
+        except (TypeError, ValueError):
+            return None
+
+    def validate_and_accept(self):
+        dp = self._parse_port(self.dst_port_edit.text())
+        if not dp:
+            QtWidgets.QMessageBox.warning(self, "提示", "本机端口需为 1-65535 的数字")
+            return
+        ep = self._parse_port(self.ext_port_edit.text())
+        if not ep:
+            QtWidgets.QMessageBox.warning(self, "提示", "对外端口需为 1-65535 的数字")
+            return
+        host = self.dst_host_edit.text().strip() or "127.0.0.1"
+        self._result = (
+            self.name_edit.text().strip(), host, dp, ep,
+            self.auto_start_check.isChecked())
         self.accept()
 
     def values(self):
@@ -1033,7 +1268,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self._quitting = False
         self.bridge = Bridge()
         self.bridge.log.connect(self.append_log)
-        self.manager = TunnelManager(self.bridge.log.emit, self.bridge.packet.emit)
+        self.bridge.ipv6.connect(self.on_ipv6_changed)
+        self.manager = TunnelManager(
+            self.bridge.log.emit, self.bridge.packet.emit, self.bridge.ipv6.emit)
         self.settings = QtCore.QSettings("GeChuan", "GeChuan")
         self.manager.load_policy(self._load_policy())
         self.manager.load_rules(self._load_rules())
@@ -1103,10 +1340,23 @@ class MainWindow(QtWidgets.QMainWindow):
             self.show_window()
 
     def show_window(self):
+        self.manager.refresh_ipv6()
         self.showNormal()
         self.raise_()
         self.activateWindow()
         self.setFocus()
+
+    def on_ipv6_changed(self, address):
+        self.ipv6_edit.setText(address or "未检测到公网 IPv6")
+        self._update_network_settings()
+        if address:
+            if self.stack.currentWidget() is self.error_page:
+                self.stack.setCurrentWidget(self.main_page)
+                self.manager.start_auto_rules()
+        elif self.stack.currentWidget() is self.main_page:
+            self.stack.setCurrentWidget(self.error_page)
+            self.manager.stop_all()
+        self._refresh_table()
 
     def quit_app(self):
         self._quitting = True
@@ -1216,9 +1466,9 @@ class MainWindow(QtWidgets.QMainWindow):
         left_layout.addLayout(bar)
 
         # 规则表格
-        self.table = QtWidgets.QTableWidget(0, 4)
+        self.table = QtWidgets.QTableWidget(0, 5)
         self.table.setHorizontalHeaderLabels(
-            ["公网访问地址 (IPv6)", "转发到本机", "状态", "连接数"])
+            ["名称", "公网访问地址 (IPv6)", "转发到本机", "状态", "连接数"])
         self.table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectRows)
         self.table.setSelectionMode(QtWidgets.QAbstractItemView.SingleSelection)
         self.table.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
@@ -1227,8 +1477,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self.table.setContextMenuPolicy(QtCore.Qt.CustomContextMenu)
         self.table.customContextMenuRequested.connect(self.show_rule_context_menu)
         header = self.table.horizontalHeader()
-        header.setSectionResizeMode(0, QtWidgets.QHeaderView.Stretch)
-        for i in (1, 2, 3):
+        header.setSectionResizeMode(0, QtWidgets.QHeaderView.ResizeToContents)
+        header.setSectionResizeMode(1, QtWidgets.QHeaderView.Stretch)
+        for i in (2, 3, 4):
             header.setSectionResizeMode(i, QtWidgets.QHeaderView.ResizeToContents)
         left_layout.addWidget(self.table, 1)
 
@@ -1395,12 +1646,9 @@ class MainWindow(QtWidgets.QMainWindow):
     def retry_ipv6(self):
         if not self.windows_supported:
             return
-        self.manager.ipv6 = self.manager.detect_ipv6()
-        self.ipv6_edit.setText(self.manager.ipv6 or "未检测到公网 IPv6")
-        self._update_network_settings()
-        if self.manager.ipv6:
-            self.stack.setCurrentWidget(self.main_page)
-        else:
+        self.manager.refresh_ipv6()
+        self.on_ipv6_changed(self.manager.ipv6)
+        if not self.manager.ipv6:
             self.error_detail.setText(
                 "重新检测后仍未找到可用的公网 IPv6 地址。\n"
                 "请确认网卡已启用 IPv6，并联系宽带运营商确认是否提供公网 IPv6。")
@@ -1505,7 +1753,7 @@ class MainWindow(QtWidgets.QMainWindow):
         row = self.table.currentRow()
         if row < 0:
             return None
-        item = self.table.item(row, 0)
+        item = self.table.item(row, 1)
         return item.data(QtCore.Qt.UserRole) if item is not None else None
 
     def append_log(self, msg):
@@ -1525,11 +1773,13 @@ class MainWindow(QtWidgets.QMainWindow):
 
         menu = QtWidgets.QMenu(self)
         start_action = menu.addAction("停止选中" if running else "启动选中")
+        property_action = menu.addAction("属性")
         copy_action = menu.addAction("复制公网地址")
         menu.addSeparator()
         delete_action = menu.addAction("删除选中")
 
         start_action.triggered.connect(lambda: self.on_toggle(not running))
+        property_action.triggered.connect(self.on_properties)
         copy_action.triggered.connect(self.copy_selected)
         delete_action.triggered.connect(self.on_remove)
 
@@ -1537,15 +1787,37 @@ class MainWindow(QtWidgets.QMainWindow):
         menu_pos = self.table.viewport().mapToGlobal(row_rect.bottomLeft())
         menu.exec(menu_pos)
 
+    def on_properties(self):
+        ep = self._selected_ep()
+        if ep is None:
+            return
+        rule = self.manager.rules.get(ep)
+        if not rule:
+            return
+        dlg = PropertyDialog(self, self.manager, rule)
+        if dlg.exec() != QtWidgets.QDialog.Accepted:
+            return
+        name, host, dp, new_ep, auto_start = dlg.values()
+        ok, msg = self.manager.update_rule(ep, name, host, dp, new_ep, auto_start)
+        if not ok:
+            QtWidgets.QMessageBox.critical(self, "保存失败", msg)
+            return
+        self._save_rules()
+        self._refresh_table()
+
     def on_add(self):
         dlg = AddDialog(self)
         if dlg.exec() != QtWidgets.QDialog.Accepted:
             return
-        host, dp, ep, auto_start = dlg.values()
-        ok, msg = self.manager.add_rule(ep, host, dp, auto_start)
+        name, host, dp, ep, auto_start = dlg.values()
+        final_name = name.strip() or default_rule_name(self.manager.rules)
+        ok, msg = self.manager.add_rule(ep, host, dp, auto_start, final_name)
         if not ok:
             QtWidgets.QMessageBox.critical(self, "添加失败", msg)
             return
+        if not name.strip():
+            QtWidgets.QMessageBox.information(
+                self, "提示", f"未填写规则名称，已使用默认名称：{final_name}")
         ok, msg = self.manager.start_rule(ep)
         if not ok:
             self.manager.remove_rule(ep)
@@ -1597,15 +1869,11 @@ class MainWindow(QtWidgets.QMainWindow):
     def copy_selected(self):
         row = self.table.currentRow()
         if row >= 0:
-            QtGui.QGuiApplication.clipboard().setText(self.table.item(row, 0).text())
+            QtGui.QGuiApplication.clipboard().setText(self.table.item(row, 1).text())
 
     def refresh_ipv6(self):
-        self.manager.ipv6 = self.manager.detect_ipv6()
-        self.ipv6_edit.setText(self.manager.ipv6 or "未检测到公网 IPv6")
-        self._update_network_settings()
-        if not self.manager.ipv6:
-            self.stack.setCurrentWidget(self.error_page)
-        self._refresh_table()
+        self.manager.refresh_ipv6()
+        self.on_ipv6_changed(self.manager.ipv6)
 
     # ---- 表格刷新（保留选中） ----
     def _refresh_table(self):
@@ -1618,12 +1886,14 @@ class MainWindow(QtWidgets.QMainWindow):
             self.table.insertRow(row)
             pub = f"[{self.manager.ipv6}]:{ep}" if self.manager.ipv6 else f"[无IPv6]:{ep}"
             cells = [
+                QtWidgets.QTableWidgetItem(rule.name),
                 QtWidgets.QTableWidgetItem(pub),
                 QtWidgets.QTableWidgetItem(f"{rule.dst_host}:{rule.dst_port}"),
                 QtWidgets.QTableWidgetItem("运行中" if rule.running else "已停止"),
                 QtWidgets.QTableWidgetItem(str(rule.active)),
             ]
-            cells[0].setData(QtCore.Qt.UserRole, ep)
+            cells[1].setData(QtCore.Qt.UserRole, ep)
+            cells[0].setToolTip(rule.name)
             for c in cells[1:]:
                 c.setTextAlignment(QtCore.Qt.AlignVCenter | QtCore.Qt.AlignHCenter)
             for col, cell in enumerate(cells):
@@ -1639,7 +1909,7 @@ class MainWindow(QtWidgets.QMainWindow):
             event.ignore()
             self.hide()
             return
-        self.manager.stop_all()
+        self.manager.shutdown()
         event.accept()
 
 

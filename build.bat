@@ -1,5 +1,6 @@
 @echo off
-chcp 65001 >nul
+pushd "%~dp0"
+%SystemRoot%\System32\chcp.com 65001 >nul
 rem 一键打包：生成图标 -> PyInstaller 生成 exe -> Inno Setup 生成安装包
 setlocal
 set PY=C:\Users\Administrator\AppData\Local\Programs\Python\Python313\python.exe
