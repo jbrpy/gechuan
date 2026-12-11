@@ -25,7 +25,7 @@ from PySide6 import QtCore, QtGui, QtWidgets, QtNetwork
 if sys.platform == "win32":
     import winreg
 
-APP_VERSION = "1.4.1"
+APP_VERSION = "1.4.2"
 MIN_WINDOWS_BUILD = 17763  # Windows 10 1809，Qt 6.12 官方支持的最低 Win10 版本
 APP_NAME = "隔川 IPv6 转发工具"
 LISTEN_HOST = "::"
@@ -1224,6 +1224,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.table.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
         self.table.verticalHeader().setVisible(False)
         self.table.setAlternatingRowColors(True)
+        self.table.setContextMenuPolicy(QtCore.Qt.CustomContextMenu)
+        self.table.customContextMenuRequested.connect(self.show_rule_context_menu)
         header = self.table.horizontalHeader()
         header.setSectionResizeMode(0, QtWidgets.QHeaderView.Stretch)
         for i in (1, 2, 3):
@@ -1510,6 +1512,31 @@ class MainWindow(QtWidgets.QMainWindow):
         self.logbox.appendPlainText(msg)
 
     # ---- 转发事件 ----
+    def show_rule_context_menu(self, pos):
+        index = self.table.indexAt(pos)
+        if not index.isValid():
+            return
+        self.table.selectRow(index.row())
+        ep = self._selected_ep()
+        if ep is None:
+            return
+        rule = self.manager.rules.get(ep)
+        running = bool(rule and rule.running)
+
+        menu = QtWidgets.QMenu(self)
+        start_action = menu.addAction("停止选中" if running else "启动选中")
+        copy_action = menu.addAction("复制公网地址")
+        menu.addSeparator()
+        delete_action = menu.addAction("删除选中")
+
+        start_action.triggered.connect(lambda: self.on_toggle(not running))
+        copy_action.triggered.connect(self.copy_selected)
+        delete_action.triggered.connect(self.on_remove)
+
+        row_rect = self.table.visualRect(index)
+        menu_pos = self.table.viewport().mapToGlobal(row_rect.bottomLeft())
+        menu.exec(menu_pos)
+
     def on_add(self):
         dlg = AddDialog(self)
         if dlg.exec() != QtWidgets.QDialog.Accepted:
