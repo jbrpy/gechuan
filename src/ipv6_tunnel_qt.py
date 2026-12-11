@@ -26,7 +26,7 @@ from PySide6 import QtCore, QtGui, QtWidgets, QtNetwork
 if sys.platform == "win32":
     import winreg
 
-APP_VERSION = "1.5.0"
+APP_VERSION = "1.5.1"
 MIN_WINDOWS_BUILD = 17763  # Windows 10 1809，Qt 6.12 官方支持的最低 Win10 版本
 APP_NAME = "隔川 IPv6 转发工具"
 LISTEN_HOST = "::"
@@ -718,6 +718,23 @@ def scan_local_listeners():
     return result
 
 
+def find_listener_process(host, port):
+    """查找本机目标地址/端口对应的监听进程；匹配通配监听地址。"""
+    try:
+        port = int(port)
+    except (TypeError, ValueError):
+        return []
+    host = (host or "127.0.0.1").strip()
+    matches = []
+    for item in scan_local_listeners():
+        if int(item["port"]) != port:
+            continue
+        address = item["address"]
+        if address in ("0.0.0.0", "::", "*", "") or address == host:
+            matches.append(item)
+    return matches
+
+
 # ---------------- 添加规则对话框 ----------------
 class AddDialog(QtWidgets.QDialog):
     def __init__(self, parent=None):
@@ -869,7 +886,7 @@ class PropertyDialog(QtWidgets.QDialog):
         self.rule = rule
         self.setWindowTitle("规则属性")
         self.setModal(True)
-        self.resize(460, 360)
+        self.resize(560, 560)
 
         root = QtWidgets.QVBoxLayout(self)
         root.setContentsMargins(20, 20, 20, 16)
@@ -899,6 +916,40 @@ class PropertyDialog(QtWidgets.QDialog):
         self.status_label.setStyleSheet("color: #475569;")
         root.addWidget(self.status_label)
 
+        process_group = QtWidgets.QGroupBox("本机端口对应进程")
+        process_layout = QtWidgets.QVBoxLayout(process_group)
+        process_toolbar = QtWidgets.QHBoxLayout()
+        self.process_hint = QtWidgets.QLabel("扫描目标地址/端口对应的监听进程。")
+        self.process_hint.setObjectName("hint")
+        self.process_hint.setWordWrap(True)
+        self.process_refresh = QtWidgets.QPushButton("重新扫描")
+        self.process_refresh.setObjectName("ghost")
+        self.process_refresh.clicked.connect(self.refresh_process_info)
+        process_toolbar.addWidget(self.process_hint, 1)
+        process_toolbar.addWidget(self.process_refresh)
+        process_layout.addLayout(process_toolbar)
+
+        self.process_table = QtWidgets.QTableWidget(0, 5)
+        self.process_table.setHorizontalHeaderLabels(
+            ["监听地址", "PID", "程序名", "程序路径", "命令行"])
+        self.process_table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectRows)
+        self.process_table.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
+        self.process_table.verticalHeader().setVisible(False)
+        self.process_table.setAlternatingRowColors(True)
+        self.process_table.setMaximumHeight(150)
+        process_header = self.process_table.horizontalHeader()
+        process_header.setSectionResizeMode(0, QtWidgets.QHeaderView.ResizeToContents)
+        process_header.setSectionResizeMode(1, QtWidgets.QHeaderView.ResizeToContents)
+        process_header.setSectionResizeMode(2, QtWidgets.QHeaderView.ResizeToContents)
+        process_header.setSectionResizeMode(3, QtWidgets.QHeaderView.Stretch)
+        process_header.setSectionResizeMode(4, QtWidgets.QHeaderView.Stretch)
+        process_layout.addWidget(self.process_table)
+        root.addWidget(process_group, 1)
+
+        self.dst_host_edit.editingFinished.connect(self.refresh_process_info)
+        self.dst_port_edit.editingFinished.connect(self.refresh_process_info)
+        self.refresh_process_info()
+
         btns = QtWidgets.QDialogButtonBox(
             QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel)
         btns.button(QtWidgets.QDialogButtonBox.Ok).setText("保存")
@@ -907,6 +958,37 @@ class PropertyDialog(QtWidgets.QDialog):
         btns.accepted.connect(self.validate_and_accept)
         btns.rejected.connect(self.reject)
         root.addWidget(btns)
+
+    def refresh_process_info(self):
+        host = self.dst_host_edit.text().strip() or "127.0.0.1"
+        port = self._parse_port(self.dst_port_edit.text())
+        self.process_table.setRowCount(0)
+        if not port:
+            self.process_hint.setText("请先填写有效的本机端口，再扫描对应进程。")
+            return
+
+        QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.WaitCursor)
+        try:
+            items = find_listener_process(host, port)
+        finally:
+            QtWidgets.QApplication.restoreOverrideCursor()
+
+        if not items:
+            self.process_hint.setText("未发现监听该端口的进程；本机服务可能未启动，或监听在其他地址。")
+            return
+
+        self.process_hint.setText(f"找到 {len(items)} 个监听该端口的进程。")
+        for item in items:
+            row = self.process_table.rowCount()
+            self.process_table.insertRow(row)
+            values = [
+                item["address"], str(item["pid"]), item["process"],
+                item["path"], item["command"],
+            ]
+            for col, value in enumerate(values):
+                cell = QtWidgets.QTableWidgetItem(value)
+                cell.setToolTip(value)
+                self.process_table.setItem(row, col, cell)
 
     @staticmethod
     def _parse_port(s):
